@@ -14,7 +14,9 @@ from app.solvers.chatgpt_web import ChatGptWebAuthenticationRequired, ChatGptWeb
 HEADERS = {"Authorization": "Bearer test-key"}
 
 
-def _server(tmp_path, monkeypatch, *, primary="codex-cli", fallbacks=None):
+def _server(tmp_path, monkeypatch, *, primary="codex-cli", fallbacks="chatgpt-work,chatgpt-web"):
+    """A host that names Work and Chat behind the CLI, as every host did until 2026-12-03 (``fallbacks`` None: one
+    that names nothing, where the CLI now answers alone; tests/test_codex_alone.py)."""
     monkeypatch.setenv("ROKID_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("ROKID_API_KEY", "test-key")
     monkeypatch.setenv("ROKID_SOLVER", primary)

@@ -2523,7 +2523,9 @@ def grey_note(pages: list[dict]) -> str:
 _ALL_TASK = _CAPTURE_CONTEXT + _COVERAGE + (
     "Answer EVERY question in the attached booklet in this one reply. List, in booklet "
     "order, every actual question, including unnumbered written, choice and diagram questions. "
-    "Determine the requested answer format from the original images. Copy its printed "
+    "Determine the requested answer format from the original images. A captured answer sheet "
+    "decides it, as the rules above say; its boxes are not questions of their own. Copy each "
+    "question's printed "
     "major label (such as 第1問) and question label (such as 問1); use empty strings for "
     "either that is not printed, including both empty when neither is printed. Give the "
     "printed answer-sheet numbers it fills (解答番号, such as [101,102]; [] when none are "

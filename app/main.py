@@ -3334,21 +3334,24 @@ def _retrying(row) -> bool:
     read_backs = failure.get("recoveries")
     recovering = bool(_work_recovery_job_id(row)) and not (type(read_backs) is int and read_backs >= RESUME_LIMIT)
     return recovering or bool(failure.get("next_route")) or (
-        failure.get("code") in _RETRYING_ISSUES and _failure_count(row) < RESUME_LIMIT)
+        (failure.get("code") in _RETRYING_ISSUES or failure.get("again") is True)
+        and _failure_count(row) < RESUME_LIMIT)
 
 
 def _booklet_routes() -> list[str]:
     """ROKID_SOLVER, then the routes that take the same booklet when it cannot answer.
 
-    No PC is at the venue and the phone is not touched, so a route that stops
-    must not end the subject. The operator's order (2026-11-16): the Codex CLI,
-    then Work when the CLI cannot be used for some other cause, then Chat
-    (first model position, Extra High verified before sending) when the usage
-    has run out. ROKID_SOLVER_FALLBACKS overrides the order; an empty value
-    disables switching.
+    The Codex CLI answers alone (the operator, 2026-12-03): nothing follows it
+    unless ROKID_SOLVER_FALLBACKS names routes. From 2026-11-16 Work and Chat
+    stood behind it. Neither ever answered a booklet inside a test's time, the
+    allowance they would save is shared with ChatGPT from December, and the
+    daily message that tried Chat showed in the operator's own chats. A read
+    of the CLI's that gives nothing is made again by the CLI (_retrying).
+    Work as the primary is still followed by Chat. ROKID_SOLVER_FALLBACKS
+    overrides the order; an empty value disables switching.
     """
     primary = (os.environ.get("ROKID_SOLVER") or "").strip()
-    default = {"codex-cli": "chatgpt-work,chatgpt-web", "chatgpt-work": "chatgpt-web"}.get(primary, "")
+    default = {"chatgpt-work": "chatgpt-web"}.get(primary, "")
     names = [primary, *(name.strip() for name in os.environ.get("ROKID_SOLVER_FALLBACKS", default).split(","))]
     return list(dict.fromkeys(name for name in names if name and (name == primary or has_booklet_route(name))))
 
@@ -3450,9 +3453,16 @@ def route_check_due(*, now: float, interval: float, deep: bool = False) -> bool:
 
 def _update_codex() -> None:
     """One attempt to bring the Codex CLI to its newest stable release, when the host is set to keep it there
-    (ROKID_CODEX_AUTO_UPDATE=1) and the night's hours have come (app/codex_update.py). Never raises: the thread
-    that calls it also checks the routes every day."""
-    if os.environ.get("ROKID_CODEX_AUTO_UPDATE") != "1" or not codex_update.due(time.time()):
+    (ROKID_CODEX_AUTO_UPDATE=1) and the night's hours have come (app/codex_update.py), or, at any hour, while the
+    CLI's own check fails for a cause a newer release may cure (not a usage limit, not a host that is not set to
+    send). Never raises: the thread that calls it also checks the routes every day."""
+    if os.environ.get("ROKID_CODEX_AUTO_UPDATE") != "1":
+        return
+    now = time.time()
+    failing = any(route.get("name") == "codex-cli" and route.get("ok") is False
+                  and route.get("code") not in ("rate_limited", "send_not_authorized")
+                  for route in (last_route_check() or {}).get("routes", []) if isinstance(route, dict))
+    if not (codex_update.due(now) or (failing and codex_update.due_now(now))):
         return
     try:
         from .solvers import codex_cli
@@ -3621,6 +3631,12 @@ def _record_solve_failure(conn, row, error: Exception, *, commit: bool = True,
         following = next((name for name in routes if name not in closed), None)
         if following:
             metadata["solve_failure"]["next_route"] = following
+    if isinstance(error, ChatGptWebReplyIncomplete) and _booklet_routes()[:1] == [_OWN_SIGN_IN[0]] \
+            and len(_booklet_routes()) == 1:
+        # The CLI alone, and its read gave nothing (no usable reply, a run that could not be carried out or did
+        # not finish). Nothing of it is held anywhere, as a chat would hold a sent message, and no route follows:
+        # the same route reads the booklet again, as often as a failure before a send is retried (_retrying).
+        metadata["solve_failure"]["again"] = True
     conn.execute("UPDATE questions SET structure_json = ? WHERE id = ?",
                  (json.dumps(metadata, ensure_ascii=False), row["id"]))
     if commit:
@@ -3683,6 +3699,8 @@ def _answer_bundle_item(conn, group: dict, row) -> dict:
         issue = ("送信結果の確認待ち。自動再送は停止しています" if code == "browser_outcome_unknown"
                  else "教科のチャットへ戻れません。新しいチャットは作っていません" if code == "chat_lost"
                  else "利用制限のため別の経路へ切り替えます" if code == "rate_limited" and retrying
+                 else "返答が得られませんでした。自動で再試行します" if (
+                     code == "reply_incomplete" and retrying and not (failure or inherited).get("next_route"))
                  else "返答が途中で終わったため別の経路へ切り替えます" if code == "reply_incomplete" and retrying
                  else "返答が途中で終わりました。資料は保持しています" if code == "reply_incomplete"
                  else "ChatGPTの利用制限です。解除後に再開してください" if code == "rate_limited"

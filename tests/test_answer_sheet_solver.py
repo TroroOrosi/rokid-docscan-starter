@@ -35,12 +35,38 @@ def test_answer_only_system_keeps_the_derivation_for_a_written_solution():
     assert "full credit" in _ANSWER_ONLY_SYSTEM
 
 
+def test_answer_only_system_follows_an_answer_sheet_that_was_captured():
+    """The operator, 2026-12-03: when the answer sheet is scanned too, the answers are to follow its form; it may be
+    printed together with the problems, as the mathematics sheets of 2026-11-17 were. Until then the request said that
+    the sheet is "often not among the images" and never what to do when it is: its boxes, their order, the units it
+    already prints and the cells it provides were nobody's to follow.
+    """
+    assert "decides the form of the answer" in _ANSWER_ONLY_SYSTEM
+    assert "解答用紙" in _ANSWER_ONLY_SYSTEM and "printed on the problem sheet itself" in _ANSWER_ONLY_SYSTEM
+    assert "in the sheet's order" in _ANSWER_ONLY_SYSTEM
+    assert "already prints beside the box" in _ANSWER_ONLY_SYSTEM
+    assert "as many digits, characters or lines as the box provides for" in _ANSWER_ONLY_SYSTEM
+    # A table of cells holds no working; a sheet with room for it, or that asks for it, does.
+    assert "takes what goes in each cell and nothing else" in _ANSWER_ONLY_SYSTEM
+    assert "takes the result and then the working" in _ANSWER_ONLY_SYSTEM
+
+
+def test_the_booklet_task_says_that_a_captured_answer_sheet_decides_the_form():
+    from app.solvers.chatgpt_web import _ALL_TASK, _COVERAGE
+
+    assert "A captured answer sheet decides it" in _ALL_TASK
+    assert "its boxes are not questions of their own" in _ALL_TASK
+    # and it is still no missing material where part of it lies outside a capture
+    assert "never list it" in _COVERAGE
+
+
 def test_answer_only_system_judges_the_form_from_the_question_and_gives_result_then_working():
-    """The answer sheet is never photographed and no format hint is sent, so the
+    """Where the answer sheet is not photographed (it often is not) and no format hint is sent, the
     working cannot hang on what "the answer sheet itself expects": a bare value
     is right only where the question shows a mark, choice, boxed number or word.
     """
-    assert "answer sheet is often not among the images" in _ANSWER_ONLY_SYSTEM
+    assert "Where no such sheet is captured" in _ANSWER_ONLY_SYSTEM
+    assert "judge the answer format from the question" in _ANSWER_ONLY_SYSTEM
     assert "answer sheet itself expects" not in _ANSWER_ONLY_SYSTEM
     assert "final result first and then" in _ANSWER_ONLY_SYSTEM
     assert "Never shorten an answer to fit a display" in _ANSWER_ONLY_SYSTEM

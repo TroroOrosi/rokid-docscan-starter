@@ -761,7 +761,7 @@ def test_the_server_half_of_the_route_runs_from_pages_to_the_answer_bundle(tmp_p
     lines = [line for line in done.stdout.splitlines() if line.startswith("RESULT ")]
     assert lines, done.stderr[-2500:]
     result = json.loads(lines[-1][7:])
-    assert result["routes"] == ["codex-cli", "chatgpt-work", "chatgpt-web"]
+    assert result["routes"] == ["codex-cli"], "nothing is named behind it: the CLI answers alone (2026-12-03)"
     assert result["solver"]["name"] == "codex-cli" and result["solver"]["ready"] is True
     assert result["bundle"] == 200
     assert result["items"] == [["ready", "④"], ["needs_input", ""]]

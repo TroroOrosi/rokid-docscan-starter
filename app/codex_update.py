@@ -37,6 +37,7 @@ _STABLE = re.compile(r"\d+\.\d+\.\d+")
 # package that holds it. The phone's is the static arm64 one (aarch64-unknown-linux-musl).
 _PLATFORM = ("--os=linux", "--cpu=arm64", "--libc=musl")
 _AGAIN_AFTER_S = 20 * 3600
+_AGAIN_SOON_S = 6 * 3600
 
 
 def folder() -> Path:
@@ -77,6 +78,16 @@ def due(now: float) -> bool:
     checked = (state() or {}).get("checked_at")
     recent = isinstance(checked, (int, float)) and 0 <= now - checked < _AGAIN_AFTER_S
     return first <= time.localtime(now).tm_hour < last and not recent
+
+
+def due_now(now: float) -> bool:
+    """Whether an attempt may be made at any hour, for a CLI whose own check fails: none in the six hours before.
+
+    The night's attempt is for a release that is merely newer. A release the service no longer takes (a flag, a
+    reply's form, a model it lists to newer clients only) leaves the only route down until then; the registry is
+    asked at once instead, and only a newer release that answers a real request is switched to (``update``)."""
+    checked = (state() or {}).get("checked_at")
+    return not (isinstance(checked, (int, float)) and 0 <= now - checked < _AGAIN_SOON_S)
 
 
 def _number(version: str) -> tuple[int, ...]:

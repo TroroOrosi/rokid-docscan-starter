@@ -159,6 +159,42 @@ def test_the_server_makes_an_attempt_only_when_set_to_and_checks_the_routes_afte
     assert '"codex_update_failed"' in capsys.readouterr().out
 
 
+def test_a_cli_that_stopped_answering_is_not_left_until_the_night(host):
+    """The operator, 2026-12-03: the Codex CLI is the only route, and it has to follow the service's changes. A release
+    the service no longer takes would otherwise stay in use until 1 o'clock: an attempt is due at any hour while the
+    CLI's check fails, at most every six hours."""
+    assert codex_update.due_now(_at(13)), "nothing was tried yet"
+    codex_update.note({"result": "current", "version": "0.170.0"}, now=_at(13))
+    assert not codex_update.due_now(_at(15)) and not codex_update.due_now(_at(18))
+    assert codex_update.due_now(_at(20)), "more than six hours on"
+
+
+def test_the_server_brings_the_update_forward_while_the_clis_check_fails(host, monkeypatch):
+    from app import main
+
+    calls = []
+    monkeypatch.setenv("ROKID_CODEX_AUTO_UPDATE", "1")
+    monkeypatch.setattr(codex_update, "due", lambda now: False)  # not the night
+    monkeypatch.setattr(codex_update, "due_now", lambda now: True)
+    monkeypatch.setattr(codex_update, "update", lambda **given: calls.append("update") or {
+        "result": "current", "version": "0.170.0"})
+    # (the check's code for the CLI, attempts made so far): a limit and a host not set to send are not a release's
+    # fault, and trying a new one against a limit would only spend
+    for code, attempts in (("ok", 0), ("rate_limited", 0), ("send_not_authorized", 0), ("provider_unavailable", 1),
+                           ("check_failed", 2), ("authentication_failed", 3), ("model_mismatch", 4)):
+        monkeypatch.setattr(main, "last_route_check", lambda code=code: {
+            "routes": [{"name": "codex-cli", "ok": code == "ok", "code": code}]})
+        main._update_codex()
+        assert len(calls) == attempts, code
+    monkeypatch.setattr(codex_update, "due_now", lambda now: False)
+    main._update_codex()
+    assert len(calls) == 4, "not again within the six hours"
+    monkeypatch.setattr(main, "last_route_check", lambda: None)
+    monkeypatch.setattr(codex_update, "due_now", lambda now: True)
+    main._update_codex()
+    assert len(calls) == 4, "no check on record is no failed check"
+
+
 def test_the_state_kept_names_versions_and_times_only(host):
     _update(host, verify=lambda binary: (_ for _ in ()).throw(RuntimeError("a made-up sentence of the service")))
     kept = json.dumps(codex_update.state())

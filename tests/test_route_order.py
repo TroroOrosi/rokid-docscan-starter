@@ -1,4 +1,7 @@
-"""The booklet's routes in the operator's order (2026-11-16): the Codex CLI, then Work, then Chat.
+"""The booklet's routes in the order of 2026-11-16, where it is named: the Codex CLI, then Work, then Chat.
+
+From 2026-12-03 the CLI answers alone unless routes are named (tests/test_codex_alone.py); what follows holds for a
+host that names them (ROKID_SOLVER_FALLBACKS=chatgpt-work,chatgpt-web).
 
 Work stands in when the CLI cannot be used for some other cause. Chat stands in when the usage has run out: Work
 draws on the allowance the CLI draws on, so a limit skips it. Work runs here behind another primary with its real
@@ -37,13 +40,17 @@ class Chat:
         return [({"group": "第1問", "label": "問1", "pages": [1], "answer_no": [1]}, SolveResult(answer="4"))]
 
 
-def booklet(client, monkeypatch, cli, work, chat, *, wait=True):
-    """One page, a bound wearer, the CLI as the primary and nothing said about fallbacks; then the capture ends."""
+def booklet(client, monkeypatch, cli, work, chat, *, wait=True, fallbacks="chatgpt-work,chatgpt-web"):
+    """One page, a bound wearer, the CLI as the primary and Work and Chat named behind it (``fallbacks`` None: nothing
+    said about fallbacks); then the capture ends."""
     from app import main
     from app.solvers.chatgpt_work import ChatGptWorkSolver
 
     monkeypatch.setenv("ROKID_SOLVER", "codex-cli")
-    monkeypatch.delenv("ROKID_SOLVER_FALLBACKS", raising=False)
+    if fallbacks is None:
+        monkeypatch.delenv("ROKID_SOLVER_FALLBACKS", raising=False)
+    else:
+        monkeypatch.setenv("ROKID_SOLVER_FALLBACKS", fallbacks)
     monkeypatch.delenv("ROKID_WORK_SPEED", raising=False)
     monkeypatch.setenv("ROKID_CHATGPT_SEND_ENABLED", "1")
     monkeypatch.setattr(main, "PRESEND_RETRY_S", 0)
@@ -83,11 +90,11 @@ def work_jobs(session):
     return store.session_jobs(session) if store.path.is_file() else []
 
 
-def test_the_cli_is_followed_by_work_and_then_chat_unless_the_order_is_given(monkeypatch):
+def test_the_routes_named_behind_the_cli_are_kept_in_their_order(monkeypatch):
     from app import main
 
-    monkeypatch.delenv("ROKID_SOLVER_FALLBACKS", raising=False)
     monkeypatch.setenv("ROKID_SOLVER", "codex-cli")
+    monkeypatch.setenv("ROKID_SOLVER_FALLBACKS", "chatgpt-work,chatgpt-web")
     assert main._booklet_routes() == ["codex-cli", "chatgpt-work", "chatgpt-web"]
     monkeypatch.setenv("ROKID_SOLVER_FALLBACKS", "chatgpt-web")
     assert main._booklet_routes() == ["codex-cli", "chatgpt-web"]

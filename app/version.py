@@ -443,7 +443,18 @@ from __future__ import annotations
 #         kept reads again: 34 questions once each and 2 answers the reads do not settle, where it was 49 and 31.
 #         (2) The answer bundle marks an answer the two reads do not settle (`uncertain`); the glasses show no such
 #         answer and its capture stays among those to take again.
-APP_VERSION = "0.93.0"
+# 0.94.0: the operator, 2026-12-03. (1) The Codex CLI answers alone: nothing follows it unless
+#         ROKID_SOLVER_FALLBACKS names routes (Work and Chat did from 2026-11-16; the daily message that tried Chat
+#         had failed three days running, and showed among the operator's own chats). A read of the CLI's that gave
+#         nothing is made again by the CLI, three times at most, where it ended the booklet at once; a usage limit
+#         still ends it. The check before use tries the CLI and nothing else. (2) While the CLI's own check fails
+#         for a cause a newer release may cure, the registry is asked at any hour, every six hours at most, where a
+#         release the service no longer took would have stayed in use until the night. (3) An answer sheet that is
+#         captured decides the form of the answers: its boxes by their printed names in its order, the cells it
+#         provides, no unit it already prints, the mark where a box is marked; a separate sheet of cells takes each
+#         cell's content alone, one with room for the working takes it. Where none is captured the form is judged
+#         from the question as before.
+APP_VERSION = "0.94.0"
 
 # HTTP API envelope. Path prefix stays "/v1" until a breaking envelope change.
 # 1.2.0: /match responses gained the additive `ocr_similarity` field.
