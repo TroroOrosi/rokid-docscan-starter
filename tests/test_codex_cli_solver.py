@@ -466,6 +466,69 @@ def test_a_named_model_that_is_refused_is_not_replaced(codex, tmp_path, monkeypa
     assert {_model_of(call) for call in codex() if call["args"][:1] == ["exec"]} == {"gpt-6.1-sol"}
 
 
+def _listed(home, *entries, version="0.173.0"):
+    """The CLI's model list with what else the service says of each model, as the phone's list of 2026-12-03 holds
+    it: (slug, {a field to say otherwise: its value}), in the order of their priority."""
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "models_cache.json").write_text(json.dumps({"client_version": version, "models": [
+        {"slug": slug, "visibility": "list", "priority": priority, "context_window": 500000,
+         "input_modalities": ["text", "image"], "service_tiers": [{"id": "priority", "name": "Fast"}],
+         "supported_reasoning_levels": [{"effort": effort} for effort in ("low", "medium", "high", "xhigh")],
+         **fields} for priority, (slug, fields) in enumerate(entries, 1)]}), encoding="utf-8")
+
+
+def _setting(call, name):
+    return next(part.split("=", 1)[1] for part in call["args"] if part.startswith(name + "="))
+
+
+def test_when_the_model_this_was_built_on_is_withdrawn_the_lists_first_reads_the_booklet(codex, tmp_path, monkeypatch, capsys):
+    """Not seen yet. The operator, 2026-12-03: the Codex CLI is the only route and has to follow the service's
+    changes. A model that is withdrawn would otherwise end every booklet until somebody changed a constant here:
+    the service's own list says what it now offers, and its first model that is shown, takes images and holds a
+    booklet as this route sizes it reads instead."""
+    _listed(tmp_path / "codex-home", ("gpt-7-mini", {"context_window": 272000}),
+            ("gpt-7-text", {"input_modalities": ["text"]}), ("gpt-7-kept-back", {"visibility": "hide"}),
+            ("gpt-7-nova", {}), ("gpt-6.1-terra", {}))
+    monkeypatch.setenv("FAKE_CODEX_FAIL_MODEL", json.dumps({"model": codex_cli.MODEL, "message": _MODEL_GONE[1]}))
+    replies = codex_cli.CodexCliSolver().answer_all(question=_booklet(tmp_path))
+
+    tried = [_model_of(call) for call in codex() if call["args"][:1] == ["exec"]]
+    assert tried[0] == codex_cli.MODEL and tried[-1] == "gpt-7-nova" and len(replies) == 2
+    assert all(result.extras["model"] == "gpt-7-nova" for _, result in replies)
+    assert '"codex_model_refused"' in capsys.readouterr().out
+    codex_cli.CodexCliSolver().check()
+    assert _model_of(codex()[-1]) == "gpt-7-nova", "and the check before use passes with it"
+
+
+def test_a_withdrawn_model_with_nothing_else_listed_is_still_said_as_such(codex, tmp_path, monkeypatch):
+    _listed(tmp_path / "codex-home", (codex_cli.MODEL, {}), ("gpt-7-mini", {"context_window": 272000}))
+    monkeypatch.setenv("FAKE_CODEX_FAIL_MODEL", json.dumps({"model": codex_cli.MODEL, "message": _MODEL_GONE[1]}))
+    with pytest.raises(ChatGptWebModelMismatch):
+        codex_cli.CodexCliSolver().check()
+
+
+def test_a_request_is_made_at_the_speed_and_effort_the_list_says_the_model_takes(codex, tmp_path, capsys):
+    """The Fast tier and the efforts are the service's to offer, model by model (its list names them). A request for
+    one it does not offer is refused or answered some other way; which, nobody has seen."""
+    home = tmp_path / "codex-home"
+    _listed(home, (codex_cli.MODEL, {}))
+    codex_cli.CodexCliSolver().answer_all(question=_booklet(tmp_path))
+    reads = [call for call in codex() if call["args"][:1] == ["exec"]]
+    assert {_setting(call, "service_tier") for call in reads} == {"priority"}
+    assert {_setting(call, "model_reasoning_effort") for call in reads} == {"low", "high"}, "locating, then the reads"
+    assert '"codex_as_offered"' not in capsys.readouterr().out
+
+    _listed(home, (codex_cli.MODEL, {"service_tiers": [], "supported_reasoning_levels": [
+        {"effort": "medium"}, {"effort": "xhigh"}]}))
+    before = len(codex())
+    codex_cli.CodexCliSolver().answer_all(question=_booklet(tmp_path, pages=3))
+    reads = [call for call in codex()[before:] if call["args"][:1] == ["exec"]]
+    assert {_setting(call, "service_tier") for call in reads} == {"default"}, "no Fast tier: the standard one"
+    # high is not offered: the nearest below it. low is not offered and nothing lies below it: the lowest there is.
+    assert {_setting(call, "model_reasoning_effort") for call in reads} == {"medium"}
+    assert '"codex_as_offered"' in capsys.readouterr().out
+
+
 # A model the service no longer offers. The first line is the CLI's own warning, read from the binary of a CLI
 # installed on this PC (codex 0.153.2, 2026-11-16); `model_not_found` is an error code in that binary's list. The
 # other two are the service's words as they have read elsewhere, which the pattern has to tolerate: no run has been

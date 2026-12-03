@@ -257,20 +257,73 @@ def _model() -> str:
     return model
 
 
+def _models_listed() -> list[dict]:
+    """The models the service offers this CLI, as the CLI keeps them (``models_cache.json``); none when the list
+    cannot be read."""
+    try:
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        models = json.loads((home / "models_cache.json").read_text(encoding="utf-8"))["models"]
+        return [entry for entry in models if isinstance(entry, dict) and isinstance(entry.get("slug"), str)]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def _first_listed(but: list[str]) -> str | None:
+    """The model the service's list ranks first among those that are shown, take images and hold a booklet as this
+    route sizes it, ``but`` aside; None when it lists no such model."""
+    fit = [entry for entry in _models_listed()
+           if entry["slug"] not in but and entry.get("visibility") == "list"
+           and type(entry.get("context_window")) is int and entry["context_window"] >= _MODEL_WINDOW
+           and "image" in (entry.get("input_modalities") or ["image"])]
+    fit.sort(key=lambda entry: entry["priority"] if type(entry.get("priority")) is int else 1_000_000)
+    return fit[0]["slug"] if fit else None
+
+
+_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+
+
+def _as_offered(model: str, effort: str, tier: str) -> tuple[str, str]:
+    """(effort, speed tier) for a request to ``model`` as the service's own list says the model takes them: the
+    standard tier where the list gives it no Fast one, and the nearest effort below the one asked for (the lowest
+    there is, where none lies below) where it does not list that effort. Unchanged where the list cannot be read,
+    does not hold the model or does not say. Nobody has seen what the service does with a request for a tier or an
+    effort a model lacks; the list is what it says beforehand (the phone's, 2026-12-03: ``service_tiers`` with id
+    ``priority`` for Fast, ``supported_reasoning_levels`` from low to ultra)."""
+    entry = next((entry for entry in _models_listed() if entry["slug"] == model), None)
+    if entry is None:
+        return effort, tier
+    tiers = entry.get("service_tiers")
+    if tier == "priority" and isinstance(tiers, list) and not any(
+            isinstance(one, dict) and one.get("id") == "priority" for one in tiers):
+        tier = "default"
+    levels = [one.get("effort") if isinstance(one, dict) else one for one in entry.get("supported_reasoning_levels") or []]
+    levels = [level for level in levels if level in _EFFORTS]
+    if levels and effort in _EFFORTS and effort not in levels:
+        below = [level for level in levels if _EFFORTS.index(level) < _EFFORTS.index(effort)]
+        effort = max(below, key=_EFFORTS.index) if below else min(levels, key=_EFFORTS.index)
+    return effort, tier
+
+
 def _with_model(run):
     """``run(model)`` with the model a booklet is read with. A model newer than ``MODEL`` that the service refuses
-    gives way to ``MODEL`` once: a model that is not offered would hand the booklet to Work and Chat, neither of
-    which answered a booklet inside a test's time on 2026-11-18. A model the operator named is never replaced."""
+    gives way to ``MODEL``; and when ``MODEL`` itself is refused (withdrawn: not seen yet), to the model the
+    service's own list ranks first for such a booklet (``_first_listed``). The CLI answers alone (2026-12-03): a
+    model that is no longer offered would end every booklet until a constant here was changed. A model the operator
+    named is never replaced."""
     model = _model()
     if model != MODEL:
         print(json.dumps({"event": "codex_model", "model": model, "built_on": MODEL}), flush=True)
-    try:
-        return run(model)
-    except ChatGptWebModelMismatch:
-        if model == MODEL or os.environ.get("ROKID_CODEX_MODEL"):
-            raise
-        print(json.dumps({"event": "codex_model_refused", "model": model}), flush=True)
-        return run(MODEL)
+    tried: list[str] = []
+    while True:
+        try:
+            return run(model)
+        except ChatGptWebModelMismatch:
+            tried.append(model)
+            following = MODEL if MODEL not in tried else _first_listed(tried)
+            if os.environ.get("ROKID_CODEX_MODEL") or following is None or len(tried) >= 3:
+                raise
+            print(json.dumps({"event": "codex_model_refused", "model": model, "next": following}), flush=True)
+            model = following
 _FIXED_TOKENS = 115_000    # the CLI's own 15,000 (14,650 with no image) and 100,000 kept for reasoning and the reply
 _TOKENS_PER_PATCH = 1.21   # an image's cost per 32-px patch, in proportion from 512x512 to 3000x3000
 
@@ -404,10 +457,24 @@ _BOX_LETTERS = ("アイウエオカキクケコサシスセソタチツテトナ
 _ROMAN = ("i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x")
 
 
+# A fraction of two whole numbers that stands by itself. One read gives a distribution's probabilities over their
+# common denominator and the other reduces them (stored pages read again, 2026-12-03): the same answer.
+_FRACTION = re.compile(r"(?<![\d./])(\d{1,7})/(\d{1,7})(?![\d./])")
+
+
+def _lowest_terms(found: re.Match) -> str:
+    top, bottom = int(found[1]), int(found[2])
+    if bottom == 0:
+        return found[0]
+    shared = math.gcd(top, bottom)
+    return str(top // shared) if bottom == shared else f"{top // shared}/{bottom // shared}"
+
+
 def _short(text: str) -> str:
     """One line of a result as it is compared: no spaces, no separators, without regard to case, a choice by its
     label alone, and without what is only another way of writing the same thing down (``_NAME`` and what follows)."""
     words = _ANSWER_WORD.sub("", unicodedata.normalize("NFKC", _LABEL_WORDS.sub(r"\1", text)))
+    words = _FRACTION.sub(_lowest_terms, words)
     parts = [_WRAPPED.sub(r"\1", _NAME.sub(r"[\1]", part)) for part in _NAMES_APART.sub(" ", words).split()]
     joined = _NAME_HYPHEN.sub("", "".join(parts))
     return re.sub(r"[、,・;]+", "", joined).replace("\N{MINUS SIGN}", "-").casefold()
@@ -1346,6 +1413,11 @@ class CodexCliSolver(Solver):
         # Fast unless a trial says standard (the operator, 2026-11-16 and 11/10). `priority` is the CLI's Fast tier;
         # `default` asks for standard routing even where a model's own default is Fast.
         tier = "default" if (os.environ.get("ROKID_CODEX_SPEED") or "").strip().lower() == "standard" else "priority"
+        asked = (effort, tier)
+        effort, tier = _as_offered(model, effort, tier)
+        if (effort, tier) != asked:
+            print(json.dumps({"event": "codex_as_offered", "model": model, "effort": effort, "tier": tier,
+                              "asked_effort": asked[0], "asked_tier": asked[1]}), flush=True)
         command = [*(cli or _command()), "exec", "-m", model, "-c", f"model_reasoning_effort={effort}",
                    "-c", f"service_tier={tier}", "-s", "read-only",
                    "--skip-git-repo-check", *(["--ephemeral"] if ephemeral else []),

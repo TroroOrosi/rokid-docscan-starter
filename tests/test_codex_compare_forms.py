@@ -55,6 +55,12 @@ def test_a_box_that_really_differs_is_still_found_under_its_name():
     ("（イ）", "イ"),
     ("ジャン＝ジャック", "ジャンジャック"),       # the double hyphen of a name in katakana
     ("〔1〕：光合成\n〔2〕：蒸散", "(1):光合成、(2):蒸散"),
+    # A fraction in lowest terms or not (stored pages read again on 2026-12-03: one read gave a distribution's
+    # probabilities over their common denominator, the other reduced them, and the answer was marked as differing).
+    ("P：12/20、5/20、3/20", "P：3/5、1/4、3/20"),
+    ("6/10", "3/5"),
+    ("平均：12/8", "平均：3/2"),
+    ("4/2", "2"),
 ])
 def test_the_same_answer_in_another_form_is_no_difference(first, second):
     assert _notes([_item([1], first)], [_item([1], second)]) == [""]
@@ -68,6 +74,9 @@ def test_the_same_answer_in_another_form_is_no_difference(first, second):
     ("A=B", "AB"),
     ("（C）", "（D）"),
     ("図1：（C）\n図2：（A）", "図1：C 図2：B"),
+    ("2/3", "3/4"),            # two fractions
+    ("12/5", "1/25"),
+    ("P：3/5、1/4、3/20", "P：3/5、1/5、3/20"),
 ])
 def test_what_differs_in_more_than_form_is_still_a_difference(first, second):
     assert all(_notes([_item([1], first)], [_item([1], second)]))

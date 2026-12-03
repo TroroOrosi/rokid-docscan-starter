@@ -453,7 +453,11 @@ from __future__ import annotations
 #         captured decides the form of the answers: its boxes by their printed names in its order, the cells it
 #         provides, no unit it already prints, the mark where a box is marked; a separate sheet of cells takes each
 #         cell's content alone, one with room for the working takes it. Where none is captured the form is judged
-#         from the question as before.
+#         from the question as before. Two reads that follow one sheet and differ in form alone agree: a lone box
+#         under the question's own number, the result under 答, the working under the sheet's heading for it, a
+#         fraction in lowest terms or not. (4) A request follows the service's own model list: the standard tier
+#         where the list gives the model no Fast one, the nearest effort it lists, and, when the model this was
+#         built on is refused, the first model the list ranks that is shown, takes images and holds a booklet.
 APP_VERSION = "0.94.0"
 
 # HTTP API envelope. Path prefix stays "/v1" until a breaking envelope change.
