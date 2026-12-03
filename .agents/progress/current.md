@@ -1,6 +1,6 @@
 # 再開入口：次のセッションはここだけ読めば始められる
 
-最終更新: 2026-12-03 21:50 Claude（最新は下の先頭の項目）。以下は 11/10 時点の要約：本人依頼（Work使用量枯渇時にChat GPT-6 Extra Highへ切替、合理性の点検、実機反映・PR管理の全権限）を実施。サーバ：Workの利用制限返答・途中で切れた最終返答・送信前の操作不能でChatへ自動切替（経路はdeck行に保存、結果不明・判読/照合不合格・録音段は切替えない）。グラス：準備10秒期限切れ（撮影要求前）でセッション全体が止まる欠陥を修正。PC：`py -3.12 -B -X utf8 -m pytest -q tests` → 2557 passed/4 skipped、`py -3.12 -B -X utf8 -m ruff check .` → All checks passed!、`gradlew --no-daemon test testDebugUnitTest assembleDebug` → BUILD SUCCESSFUL・861件/失敗0（PageChangeLumaTestはPython全体と並行実行した1回だけ失敗、単独と再実行は通過）。独立レビューの指摘4件を反映。
+最終更新: 2026-12-04 00:30 Claude（最新は下の先頭の項目）。以下は 11/10 時点の要約：本人依頼（Work使用量枯渇時にChat GPT-6 Extra Highへ切替、合理性の点検、実機反映・PR管理の全権限）を実施。サーバ：Workの利用制限返答・途中で切れた最終返答・送信前の操作不能でChatへ自動切替（経路はdeck行に保存、結果不明・判読/照合不合格・録音段は切替えない）。グラス：準備10秒期限切れ（撮影要求前）でセッション全体が止まる欠陥を修正。PC：`py -3.12 -B -X utf8 -m pytest -q tests` → 2557 passed/4 skipped、`py -3.12 -B -X utf8 -m ruff check .` → All checks passed!、`gradlew --no-daemon test testDebugUnitTest assembleDebug` → BUILD SUCCESSFUL・861件/失敗0（PageChangeLumaTestはPython全体と並行実行した1回だけ失敗、単独と再実行は通過）。独立レビューの指摘4件を反映。
 
 **Codex のみの経路、解答用紙の形式、ファームウェア 1.30.012 の確認、数学B の保存頁の読み直し（12/03。本人（要旨）：実際に使用してきたので確認すること／解答用紙もスキャンされたらその形式に合わせる（問題と一体のこともある）／経路を Codex のみにし、アップデートと仕様変更に対応できるように／試しに、失敗した数学B をもう一度スキャンする）。** 記録は §M-46。
 
@@ -11,6 +11,8 @@
 - **確かめた**：§M-46 (7)。pytest 3374、予行 PASS・配備・稼働中の確認（Codex だけ、7.2 秒）。新ファームウェアで本番＋実サーバー 42／42、40 頁 156／156、作った拒否からの復帰 44／44。作り物の解答用紙の冊子 14／14（旧い依頼文は 10／14）。数学B の保存頁 19 項目中 17 が解答（うち 4 は片方の読みだけ）、190.6 秒（標準）。
 - **確かめていない**：掛けての使用（新ファームウェア）。数学B の撮り直し。掛けて撮った本物の解答用紙。モデルの取り下げなどの仕様変更の経路（作り物の試験のみ）。
 - **道具**：`data/trial-1203/`（追跡外）に `pull_all.sh`（使用の記録の回収）、`sheet_trial.sh`（電話の予行用の複製で 1 回読む）、`phone_codex_only.sh`（look／apply／check／undo）。
+- **PC 側の毎日の確認（12/04、本人：作る、低いモデル・低いエフォートのセッションで。§M-46 (10)、台帳 3-74）**：アプリの定期タスク `codex-daily-watch`（毎日 7:10 頃、Haiku 5.5、エフォート low は `.claude/settings.local.json` の `modelSettings` で指定）が `py -3.12 -X utf8 data/codex-watch/codex_watch.py` を 1 回実行する。読むだけ（電話もモデルも変えない）。結果は `data/codex-watch/log.txt` に 1 行ずつ残る：**作業を始める日はまずこれを読む**。異常側の通し直しは手動タスク `codex-daily-watch-alert-test`（作り物の読み、電話に触れない）。判定の試験は `py -3.12 -m pytest data/codex-watch/test_codex_watch.py -q`。**本人の判断待ち**：異常時に携帯へ届かせるか（無人のセッションは Remote Control につながらない）、正常の回にも出るアプリの完了のバナーをどうするか。
+- **訂正（12/04、台帳 4-40）**：電話のログの時刻は UTC。12/03 の報告と記録の日付のうち、CLI の更新（正しくは 11/25・12/03 の 01 時頃）と Chat の失敗（正しくは 12/01〜12/03 の 02:40 頃）が 1 日早かった。本人への報告でも訂正する。
 
 次にやること：
 
