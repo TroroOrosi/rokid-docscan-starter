@@ -506,9 +506,23 @@ public class LocalReviewTest {
 
     @Test public void theEndIsWrittenWhenItIsAskedForAndWhenTheBookletHasBeenHandedOver() throws Exception {
         Surface surface = new Surface(); surface.holdForPage = true;
+        CountDownLatch finalRequest = new CountDownLatch(1);
+        CountDownLatch releaseReceipt = new CountDownLatch(1);
+        CountDownLatch handedOver = new CountDownLatch(1);
         try (MockWebServer server = refusingServer(new java.util.concurrent.atomic.AtomicBoolean(false))) {
+            Dispatcher replies = server.getDispatcher();
+            server.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest request) throws InterruptedException {
+                    if (request.getPath().contains("/finalize-reading")) {
+                        finalRequest.countDown();
+                        if (!releaseReceipt.await(5, TimeUnit.SECONDS)) return new MockResponse().setResponseCode(503);
+                    }
+                    return replies.dispatch(request);
+                }
+            });
             DocScanController controller = new DocScanController(RuntimeEnvironment.getApplication(), surface, null,
-                    (state, lines, diagnostic) -> {}, new ClientIdentity("test", "test", "test"));
+                    (state, lines, diagnostic) -> { if (state == RelayState.REVIEW) handedOver.countDown(); },
+                    new ClientIdentity("test", "test", "test"));
             try {
                 controller.configureForLocalStart(server.url("/").toString(), "", 270);
                 controller.startLocalSession(false); barrier(controller);
@@ -520,15 +534,21 @@ public class LocalReviewTest {
                 assertEquals("one end, however often it is asked for", 1, useLog("end_requested").size());
                 assertLine("end_requested state=CAPTURE_REVIEW", useLog("end_requested").get(0));
                 commitVisible(controller, surface);
-                waitForUpload(controller); waitForUpload(controller); waitForUpload(controller);
+                assertTrue("the handset has the final request", finalRequest.await(5, TimeUnit.SECONDS));
+                assertEquals("a request in flight has no completion yet", List.of(), useLog("finalize_done"));
+                releaseReceipt.countDown();
+                assertTrue("the controller accepted the handset's receipt", handedOver.await(5, TimeUnit.SECONDS));
+                waitForUpload(controller);
                 assertEquals(RelayState.REVIEW, controller.getState());
-                assertEquals(1, useLog("finalize_done").size());
-                assertLine("finalize_done ms=\\d+", useLog("finalize_done").get(0));
+                assertEquals("one handover for these six HTTP calls", 6, server.getRequestCount());
+                List<String> completions = useLog("finalize_done");
+                assertEquals(completions.toString(), 1, completions.size());
+                assertLine("finalize_done ms=\\d+", completions.get(0));
                 List<String> kinds = new java.util.ArrayList<>();
                 for (String line : useLog("upload_begin")) kinds.add(line.split(" ")[1]);
                 // "check": the phone is asked which pages to take again before the booklet is finalized (2026-11-19).
                 assertEquals(List.of("kind=document", "kind=page", "kind=check", "kind=finalize", "kind=exam", "kind=finalize_reading"), kinds);
-            } finally { controller.close(); }
+            } finally { releaseReceipt.countDown(); controller.close(); }
         }
     }
 
@@ -1198,6 +1218,7 @@ public class LocalReviewTest {
     @Test public void aMixedRecordingFailureKeepsPaperCaptureReviewAndStageOneUsableWithoutAttachingBrokenAudio() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         Surface surface = new Surface(); surface.holdForPage = true;
+        CountDownLatch handedOver = new CountDownLatch(1);
         List<String> requests = new java.util.concurrent.CopyOnWriteArrayList<>();
         try (MockWebServer server = new MockWebServer()) {
             server.setDispatcher(new Dispatcher() {
@@ -1209,7 +1230,8 @@ public class LocalReviewTest {
                 }
             });
             DocScanController controller = new DocScanController(context, surface, null,
-                    (state, lines, diagnostic) -> {}, new ClientIdentity("test", "test", "test"));
+                    (state, lines, diagnostic) -> { if (state == RelayState.REVIEW) handedOver.countDown(); },
+                    new ClientIdentity("test", "test", "test"));
             try {
                 controller.configureForLocalStart(server.url("/").toString(), "", 270);
                 controller.startLocalSession("mixed", accepted -> assertTrue(accepted));
@@ -1228,8 +1250,10 @@ public class LocalReviewTest {
                 barrier(controller);
                 ((ExecutorService)get(controller, "localNetwork")).submit(() -> {}).get(5, TimeUnit.SECONDS);
                 barrier(controller);
-                controller.completeListening(); barrier(controller);
-                ((ExecutorService)get(controller, "localNetwork")).submit(() -> {}).get(5, TimeUnit.SECONDS);
+                controller.completeListening();
+                assertTrue("the paper submission's receipt must be handled before closing this controller",
+                        handedOver.await(5, TimeUnit.SECONDS));
+                waitForUpload(controller);
                 assertTrue(requests.contains("/v1/exam-sessions/7/finalize-reading?solve=background"));
                 assertFalse(requests.contains("/v1/exam-sessions/7/document-audio"));
                 assertTrue(((LocalCaptureSession)get(controller, "localSession")).contains(photo));

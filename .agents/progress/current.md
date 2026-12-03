@@ -1,7 +1,7 @@
 # 再開入口：次のセッションはここだけ読めば始められる
 
 **12/04 演習後の誤答シミュレーション**　初期100→90→70の設定をグラスに保存。Codexが筆記の通常解答を確定してから復習用の誤答を生成し、サーバーが配点・部分点を集計します。
-- PCの自作問題で `py -3.12 -B -X utf8 data/device-setup/reports/study-review/study_trial.py` → `PASS stand-in pc-bundle.json`（送信前に100→70％、7/10点）。同じ応答をAndroidのActivityで描画し、正答・誤答・解説を照合。APK 0.45.0。
+- PCの自作問題で `py -3.12 -B -X utf8 data/device-setup/reports/study-review/study_trial.py` → `PASS stand-in pc-bundle.json`（送信前に100→70％、7/10点）。同じ応答をAndroidの復習画面で照合。`gradlew.bat test testDebugUnitTest assembleDebug` → `BUILD SUCCESSFUL`（1,180件、失敗0）。APK 0.45.0。
 - 再開・再撮影には新しい設定を使い、同じ回の通信再試行と過去の答案は当時の目標を維持。スマホ用FastAPI 0.99.1で `pytest -q tests/test_answer_bundle_api.py tests/test_study_scoring.py` → `101 passed`。
 - Runs on: 実GPTの教育的妥当性とグラス実機表示は個別承認待ち。PC検証の画像・応答・試行コマンドは `data/device-setup/reports/study-review/`。
 
