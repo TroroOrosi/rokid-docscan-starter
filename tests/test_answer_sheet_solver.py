@@ -48,7 +48,11 @@ def test_answer_only_system_follows_an_answer_sheet_that_was_captured():
     assert "as many digits, characters or lines as the box provides for" in _ANSWER_ONLY_SYSTEM
     # A table of cells holds no working; a sheet with room for it, or that asks for it, does.
     assert "takes what goes in each cell and nothing else" in _ANSWER_ONLY_SYSTEM
-    assert "takes the result and then the working" in _ANSWER_ONLY_SYSTEM
+    assert "takes the result first and then the working" in _ANSWER_ONLY_SYSTEM
+    # Two reads of one sheet wrote the same answers in two forms (phone, 2026-12-03: a lone box under the question's
+    # own number or not, the working under 式 or under the sheet's heading); the form is said once, for both.
+    assert "Where the question has one box, give what goes in it with nothing before it" in _ANSWER_ONLY_SYSTEM
+    assert "whatever the sheet calls that box" in _ANSWER_ONLY_SYSTEM
 
 
 def test_the_booklet_task_says_that_a_captured_answer_sheet_decides_the_form():

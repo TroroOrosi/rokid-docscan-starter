@@ -362,8 +362,14 @@ def _plain(value) -> str:
     return "".join(unicodedata.normalize("NFKC", value).split()) if isinstance(value, str) else ""
 
 
-# Where an answer's working begins: the line the request asks for (llm_adapter._ANSWER_ONLY_SYSTEM).
-_WORKING = re.compile(r"^[ \t\u3000]*式[ \t\u3000]*[:：]", re.MULTILINE)
+# Where an answer's working begins: the line the request asks for (llm_adapter._ANSWER_ONLY_SYSTEM), or the heading
+# an answer sheet gives the box for it. A read that follows a captured sheet wrote the working under the sheet's own
+# words (途中の式) where the other read wrote 式, and the two were marked as differing (phone, 2026-12-03).
+_WORKING = re.compile(r"^[ \t　]*(?:途中の?式|途中計算|計算過程|計算|考え方|求め方|解き方|説明|式)[ \t　]*[:：]",
+                      re.MULTILINE)
+# The word a sheet prints before the box for the result (答, 答え, 解答): one read writes the result under it and the
+# other writes the result alone. Applied to text after NFKC, where the colon is the narrow one.
+_ANSWER_WORD = re.compile(r"^(?:答え?|解答|こたえ):", re.MULTILINE)
 
 
 def _result(answer: str) -> str:
@@ -401,7 +407,7 @@ _ROMAN = ("i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x")
 def _short(text: str) -> str:
     """One line of a result as it is compared: no spaces, no separators, without regard to case, a choice by its
     label alone, and without what is only another way of writing the same thing down (``_NAME`` and what follows)."""
-    words = unicodedata.normalize("NFKC", _LABEL_WORDS.sub(r"\1", text))
+    words = _ANSWER_WORD.sub("", unicodedata.normalize("NFKC", _LABEL_WORDS.sub(r"\1", text)))
     parts = [_WRAPPED.sub(r"\1", _NAME.sub(r"[\1]", part)) for part in _NAMES_APART.sub(" ", words).split()]
     joined = _NAME_HYPHEN.sub("", "".join(parts))
     return re.sub(r"[、,・;]+", "", joined).replace("\N{MINUS SIGN}", "-").casefold()
@@ -575,11 +581,14 @@ def _slot_marks(replies: list, slots: list) -> dict:
     answer stands for each of them. Until 2026-11-18 the lines were compared only while all of them together were no
     longer than one mark: the seven boxes of a word bank went uncompared and looked agreed on."""
     marks: dict = {}
-    for (_, result), keys in zip(replies, slots):
+    for (item, result), keys in zip(replies, slots):
         if not _answered(result):
             marks.update(dict.fromkeys(keys, _UNANSWERED))
             continue
-        names = [key[2] if key[0] == "box" else key[1] if key[0] == "number" else "" for key in keys]
+        # A question that goes by its label alone is named by that label (its group where it has none), without
+        # its brackets: a read that follows an answer sheet writes a lone box under it ("3：イ、エ" for question 3).
+        own = (_plain(item.get("label")) or _plain(item.get("group"))).strip(_LABEL_ENDS + "()[]〔〕【】")
+        names = [key[2] if key[0] == "box" else key[1] if key[0] == "number" else own for key in keys]
         whole = _mark(result.answer)
         if whole is not None and len(keys) == 1:
             whole = _unnamed(whole, names[0])  # "[7]：①" for answer number 7 is ①
