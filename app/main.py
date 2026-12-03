@@ -2526,6 +2526,7 @@ def get_exam_session(session_id: int) -> dict:
         return {
             "session_id": session_id,
             "locked": locked,
+            "retake_mark": _retake_mark(session),
             **({"target_score_percent": target} if target is not None else {}),
             "mode": session["mode"],
             "voice_enabled": bool(session["voice_enabled"]),
@@ -4270,15 +4271,25 @@ def _retake_open(session) -> bool:
     return found is not None and found.get("state") == "open"
 
 
-def _retake_close(conn, session_id: int) -> bool:
+def _retake_mark(session) -> int:
+    """Identity of this capture, independent of the solution-id boundary used to compare old answers."""
+    found = _retake_round(session)
+    if found is None:
+        return 0
+    # Retakes already on disk before capture numbers existed are the first recorded retake.
+    number = found.get("retake_mark")
+    return number if type(number) is int and number > 0 else 1
+
+
+def _retake_close(conn, session_id: int, retake_mark: int) -> bool:
     """The new reading has answered, or has given up: the answers are given again. Not committed here."""
     row = conn.execute("SELECT retake_json FROM exam_sessions WHERE id = ?", (session_id,)).fetchone()
     found = _retake_round(row) if row is not None else None
-    if found is None or found.get("state") != "open":
+    if found is None or found.get("state") != "open" or _retake_mark(row) != retake_mark:
         return False
-    conn.execute("UPDATE exam_sessions SET retake_json = ? WHERE id = ?",
-                 (json.dumps({**found, "state": "done"}), session_id))
-    return True
+    changed = conn.execute("UPDATE exam_sessions SET retake_json = ? WHERE id = ? AND retake_json = ?",
+                           (json.dumps({**found, "state": "done"}), session_id, row["retake_json"]))
+    return changed.rowcount == 1
 
 
 def _placed_again(conn, session_id: int, replies: list, page_count: int) -> dict[int, int]:
@@ -4312,24 +4323,20 @@ def _placed_again(conn, session_id: int, replies: list, page_count: int) -> dict
     return placed
 
 
-# The sessions whose booklet is being read again after a retake by the batch that runs now (_answer_booklet): that
-# batch closes the retake when it ends, whatever came of it (_solve_deck_in_background).
-_resolving: set[int] = set()
-
 # The sessions whose route has shown its first read's answers and is still comparing them with its other read.
 # In memory on purpose: after a restart no comparison is under way, and the booklet then says that nothing was
 # compared (_answer_snapshot).
 _comparing: set[int] = set()
 
 
-def _answer_deck(conn, session, session_id: int, doc_id: int) -> bool:
+def _answer_deck(conn, session, session_id: int, doc_id: int, attempted_retakes: set[int]) -> bool:
     try:
-        return _answer_booklet(conn, session, session_id, doc_id)
+        return _answer_booklet(conn, session, session_id, doc_id, attempted_retakes)
     finally:
         _comparing.discard(session_id)  # compared, failed or given up: nothing is under way any more
 
 
-def _answer_booklet(conn, session, session_id: int, doc_id: int) -> bool:
+def _answer_booklet(conn, session, session_id: int, doc_id: int, attempted_retakes: set[int]) -> bool:
     """The whole booklet in ONE message when the routed solver can take it.
 
     Returns False when the solver answers per question instead. Otherwise the
@@ -4355,7 +4362,7 @@ def _answer_booklet(conn, session, session_id: int, doc_id: int) -> bool:
     if items and all(_latest_solution_row(conn, row["id"]) for row in items) and not again:
         return True  # a repeated finalize must not ask again
     if again:
-        _resolving.add(session_id)
+        attempted_retakes.add(_retake_mark(session))
     source_pages = _document_source_pages(conn, doc_id, session_id)
     question = Question(
         question_no=None,
@@ -4388,7 +4395,7 @@ def _answer_booklet(conn, session, session_id: int, doc_id: int) -> bool:
             # Over the rows that are shown; the retake is closed in the same commit, so the answers are given
             # again exactly when the new ones are there.
             placed.update(_placed_again(conn, session_id, replies, len(source_pages)))
-            _retake_close(conn, session_id)
+            _retake_close(conn, session_id, _retake_mark(session))
             _save_compared(conn, session_id, doc_id, placed, [], replies, route or "chatgpt-web", len(source_pages))
             return
         problems = _model_problems([item for item, _ in replies], len(source_pages))
@@ -4487,6 +4494,15 @@ def _answer_booklet(conn, session, session_id: int, doc_id: int) -> bool:
         return False
     if early:
         try:
+            if question.target_score_percent is not None:
+                # The wearer may have started a retake while this comparison was running. Keep its
+                # corrected answers as the previous reading's fallback, without grading the new reading.
+                # Serialize this check with /retake and the compared answers' commit.
+                conn.execute("BEGIN IMMEDIATE")
+                if _retake_mark(_exam_session_or_404(conn, session_id)) != _retake_mark(session):
+                    for _, result in replies:
+                        if isinstance(result, SolveResult):
+                            result.extras.pop("study_score", None)
             _save_compared(conn, session_id, doc_id, placed, early, replies, route or "chatgpt-web", len(source_pages))
         except Exception as error:  # noqa: BLE001 - the answers that are out are not taken back
             return not_compared(error)
@@ -4990,6 +5006,9 @@ def _record_batch_crash(conn, session_id: int, doc_id: int, error: Exception) ->
 
 def _solve_deck_in_background(session_id: int, doc_id: int) -> None:
     conn = db.connect()
+    reading_mark = None
+    waiting_for_capture = False
+    attempted_retakes: set[int] = set()
     try:
         if os.environ.get("ROKID_SOLVER", "").strip() == "chatgpt-work":
             try:
@@ -4998,8 +5017,12 @@ def _solve_deck_in_background(session_id: int, doc_id: int) -> None:
                 return
         while True:
             session = _exam_session_or_404(conn, session_id)
+            reading_mark = _retake_mark(session)
+            waiting_for_capture = _retake_open(session) and _session_phase(session) == "reading"
+            if waiting_for_capture:
+                return  # the new capture has not been finalized
             closed = _route_closed_count(conn, session_id)
-            if not _answer_deck(conn, session, session_id, doc_id):
+            if not _answer_deck(conn, session, session_id, doc_id, attempted_retakes):
                 break
             if _route_closed_count(conn, session_id) > closed:
                 continue  # A route just closed: the next one takes the same booklet now.
@@ -5021,23 +5044,21 @@ def _solve_deck_in_background(session_id: int, doc_id: int) -> None:
             raise
         _record_batch_crash(conn, session_id, doc_id, error)
     finally:
-        with _background_solves_lock:
-            _background_solves.discard(session_id)
-        # A bind may have observed the old worker just before it ended. Release
-        # ownership, then read committed state once: it or the bind starts the
-        # next worker, while the per-session set prevents a duplicate.
         try:
-            conn.rollback()
-            latest = _exam_session_or_404(conn, session_id)
-            if session_id in _resolving:
-                # This batch read the booklet again after a retake. Whatever came of it, the wait is over: with
-                # nothing new saved the answers from before are given again (a failure moved the revision on).
-                _resolving.discard(session_id)
-                if _retake_close(conn, session_id):
+            try:
+                conn.rollback()
+                if reading_mark in attempted_retakes:
+                    _retake_close(conn, session_id, reading_mark)
                     conn.commit()
-            elif _retake_open(latest) and _session_phase(latest) == "reviewing":
-                # The retake's capture ended while this batch, begun before it, still ran (its second read): the
-                # booklet is read again now.
+            finally:
+                with _background_solves_lock:
+                    _background_solves.discard(session_id)
+            # While a comparison ran, the wearer may already have finalized the next capture. Start that
+            # reading once the old worker releases ownership. A blocked batch of the same capture waits
+            # for permission or the normal retry, without repeatedly scheduling itself here.
+            latest = _exam_session_or_404(conn, session_id)
+            if (reading_mark is not None and (waiting_for_capture or _retake_mark(latest) != reading_mark)
+                    and _retake_open(latest) and _session_phase(latest) == "reviewing"):
                 with _background_solves_lock:
                     waiting = session_id not in _background_solves
                     if waiting:
@@ -5057,7 +5078,9 @@ def _solve_deck_in_background(session_id: int, doc_id: int) -> None:
             conn.close()
 
 @app.post("/v1/exam-sessions/{session_id}/finalize-reading")
-def exam_finalize_reading(session_id: int, solve: Literal["background"] | None = None) -> dict:
+def exam_finalize_reading(session_id: int, solve: Literal["background"] | None = None,
+                          target_score_percent: Literal["100", "90", "70"] | None = None,
+                          retake_mark: int | None = None) -> dict:
     """Declare 読取完了 (finish_reading = double tap): the reading phase is over.
 
     From here the camera stays closed, so the privacy LED is dark for the
@@ -5078,6 +5101,9 @@ def exam_finalize_reading(session_id: int, solve: Literal["background"] | None =
     transition still happen (they reveal nothing), but server-side solving is
     skipped and the response carries locked=true.
 
+    A new written study or mock capture may pick its target at this point. A retry returns the target
+    accepted for that capture. Its optional retake_mark binds a delayed request to the capture it ended.
+
     0 problems (nothing readable on any page): the claim is reverted in the
     same transaction and the session stays in the reading phase (response
     status "reading"), so the ack's 再読取 guidance is actionable — replace
@@ -5089,6 +5115,14 @@ def exam_finalize_reading(session_id: int, solve: Literal["background"] | None =
         conn.execute("BEGIN IMMEDIATE")
         session = _exam_session_or_404(conn, session_id)
         doc_id = _require_document_exam(session)
+        active_mark = _retake_mark(session)
+        if retake_mark is not None and retake_mark != active_mark:
+            raise HTTPException(status_code=409, detail="this finalize belongs to a different capture")
+        if _retake_open(session) and _doc_or_404(conn, doc_id)["status"] != "ready":
+            raise HTTPException(status_code=409, detail="finalize the retaken document before ending the reading")
+        selected_target = int(target_score_percent) if target_score_percent is not None else None
+        if session["mode"] == "real" and selected_target in (90, 70):
+            raise HTTPException(status_code=400, detail="mistake simulation is available only for study and mock review")
         total_pages = _exam_total_pages(conn, doc_id)
         locked = session["mode"] == "real" and not config.ALLOW_REAL_EXAM_SOLVE
         solver_env = (os.environ.get("ROKID_SOLVER") or "").strip()
@@ -5145,6 +5179,14 @@ def exam_finalize_reading(session_id: int, solve: Literal["background"] | None =
                     )
                     reverted = True
                 _insert_deck(conn, session_id, doc_id, problems)
+            # Only a fresh capture picks a target. A restarted worker with no deck rows yet can reclaim
+            # a reviewing session above, but must reuse that reading's original prompt and cached answer.
+            if (not reverted and _session_phase(session) == "reading"
+                    and session["mode"] in ("study", "mock") and session["exam_type"] == "written" and not session["audio_path"]
+                    and selected_target is not None and selected_target != _study_target(session)):
+                state = {**_review_state(session), "target_score_percent": selected_target}
+                conn.execute("UPDATE exam_sessions SET retake_json = ? WHERE id = ?", (json.dumps(state), session_id))
+                session = _exam_session_or_404(conn, session_id)
             conn.commit()
 
         # Optional server-side solve-all — resumable: solve every deck problem
@@ -5175,8 +5217,11 @@ def exam_finalize_reading(session_id: int, solve: Literal["background"] | None =
                 {**d, "solved": False, "served_by": None, "answer_confidence": None}
                 for d in deck
             ]
+        target = _study_target(session)
         body = {
             "session_id": session_id,
+            **({"retake_mark": active_mark} if retake_mark is not None else {}),
+            **({"target_score_percent": target} if target is not None else {}),
             # 0 problems segmented -> the claim was reverted and the session
             # is still in the reading phase (re-scan + finalize again works).
             "status": "reading" if reverted else "reviewing",
@@ -5209,7 +5254,7 @@ def exam_finalize_reading(session_id: int, solve: Literal["background"] | None =
 
 
 @app.post("/v1/exam-sessions/{session_id}/retake")
-def exam_retake(session_id: int) -> dict:
+def exam_retake(session_id: int, retake_mark: int | None = None) -> dict:
     """The wearer takes pages again after reading the answers: the booklet takes pages again.
 
     The glasses call this before they send the first page taken again (the last net; what the phone can tell by
@@ -5217,27 +5262,32 @@ def exam_retake(session_id: int) -> dict:
     sent under its own number takes that page's place, and the two finalize calls end the capture as at the first
     end. The booklet is then read again whole and its answers go over the questions that were shown
     (``_answer_booklet``). From this call until those answers are saved, or that reading has given up, no answers
-    are given. Asked again before the capture has ended, it changes nothing.
+    are given. A caller that names the preceding capture can recover the same receipt even after the
+    new answers have been saved, without reopening the document.
     """
     conn = db.connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
         session = _exam_session_or_404(conn, session_id)
         doc_id = _require_document_exam(session)
-        document = conn.execute("SELECT status FROM documents WHERE id = ?", (doc_id,)).fetchone()
-        if _retake_open(session) and _session_phase(session) == "reading" and document["status"] == "open":
+        capture = _retake_mark(session)
+        if ((retake_mark is None and _retake_open(session))
+                or (retake_mark is not None and retake_mark >= 0 and retake_mark + 1 == capture)):
             conn.rollback()
-            return {"session_id": session_id, "document_id": doc_id, "already": True}
+            return {"session_id": session_id, "document_id": doc_id, "already": True, "retake_mark": capture}
+        if retake_mark is not None and (retake_mark != capture or _retake_open(session)):
+            raise HTTPException(status_code=409, detail="this retake does not match a completed capture")
         if (session["analysis_stage"] != "single" or _session_phase(session) != "reviewing"
                 or not any(_latest_solution_row(conn, row["id"]) for row in _deck_question_rows(conn, session_id))):
             raise HTTPException(status_code=409, detail="this reading has no answers to take pages again for")
         mark = conn.execute("SELECT COALESCE(MAX(id), 0) FROM solutions").fetchone()[0]
         conn.execute("UPDATE documents SET status = 'open' WHERE id = ?", (doc_id,))
+        capture += 1
         conn.execute("UPDATE exam_sessions SET status = 'open', retake_json = ? WHERE id = ?",
-                     (json.dumps({**_review_state(session), "mark": mark, "state": "open"}), session_id))
+                     (json.dumps({**_review_state(session), "mark": mark, "state": "open", "retake_mark": capture}), session_id))
         conn.commit()
         print(json.dumps({"event": "retake", "session_id": session_id, "document_id": doc_id}), flush=True)
-        return {"session_id": session_id, "document_id": doc_id, "already": False}
+        return {"session_id": session_id, "document_id": doc_id, "already": False, "retake_mark": capture}
     finally:
         conn.close()
 

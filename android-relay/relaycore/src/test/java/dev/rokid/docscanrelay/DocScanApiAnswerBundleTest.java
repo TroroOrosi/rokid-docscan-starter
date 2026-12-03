@@ -88,6 +88,40 @@ public class DocScanApiAnswerBundleTest {
         }
     }
 
+    @Test public void onlyARecordedRetakeMarkChangesTheReopenRequest() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            DocScanApi client = api(server);
+            server.enqueue(new MockResponse().setBody("{}"));
+            client.retakeSession(7);
+            assertEquals("/v1/exam-sessions/7/retake", server.takeRequest().getPath());
+            server.enqueue(new MockResponse().setBody("{\"retake_mark\":12}"));
+            assertEquals(12L, client.retakeSession(7, 11L).getLong("retake_mark"));
+            RecordedRequest reopen = server.takeRequest();
+            assertEquals("POST", reopen.getMethod());
+            assertEquals("/v1/exam-sessions/7/retake?retake_mark=11", reopen.getPath());
+        }
+    }
+
+    @Test public void onlyAnExplicitStudyTargetChangesTheBackgroundFinalizationRequest() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            DocScanApi client = api(server);
+            server.enqueue(new MockResponse().setBody("{}"));
+            client.finalizeReadingLocal(7);
+            String background = "/v1/exam-sessions/7/finalize-reading?solve=background";
+            assertEquals(background, server.takeRequest().getPath());
+            for (int target : java.util.List.of(100, 90, 70)) {
+                server.enqueue(new MockResponse().setBody("{}"));
+                client.finalizeReadingLocal(7, target, 0L);
+                RecordedRequest finish = server.takeRequest();
+                assertEquals("POST", finish.getMethod());
+                assertEquals(background + "&target_score_percent=" + target + "&retake_mark=0", finish.getPath());
+            }
+            assertThrows(IllegalArgumentException.class, () -> client.finalizeReadingLocal(7, 75, 0L));
+            assertThrows(IllegalArgumentException.class, () -> client.finalizeReadingLocal(7, 70, -1L));
+            assertEquals(4, server.getRequestCount());
+        }
+    }
+
     @Test public void onlyAnExplicitStudyTargetChangesTheSessionCreationRequest() throws Exception {
         try (MockWebServer server = new MockWebServer()) {
             DocScanApi client = api(server);

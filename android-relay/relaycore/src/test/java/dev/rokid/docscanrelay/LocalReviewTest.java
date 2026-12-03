@@ -980,6 +980,170 @@ public class LocalReviewTest {
         } finally { controller.close(); }
     }
 
+    @Test public void aBoundWrittenReadingUsesTheNextSelectionAndKeepsTheAcceptedTargetWhenReopened() throws Exception {
+        // New solve, already accepted solve after a lost receipt, and a server without a target in its receipt.
+        for (Integer echoedTarget : java.util.Arrays.asList(70, 90, null)) {
+            Context context = RuntimeEnvironment.getApplication();
+            File root = new File(context.getFilesDir(), "local-scans");
+            List<String> requests = new java.util.concurrent.CopyOnWriteArrayList<>();
+            try (MockWebServer server = new MockWebServer()) {
+                String address = server.url("/").toString().replaceAll("/+$", "");
+                boolean preUpgrade = Integer.valueOf(90).equals(echoedTarget);
+                server.setDispatcher(new Dispatcher() {
+                    @Override public MockResponse dispatch(RecordedRequest request) {
+                        requests.add(request.getPath());
+                        if ("/v1/exam-sessions/7".equals(request.getPath())) return new MockResponse().setBody("{\"retake_mark\":31}");
+                        if (request.getPath().contains("finalize-reading")) {
+                            String echo = echoedTarget == null ? "" : ",\"target_score_percent\":" + echoedTarget;
+                            return new MockResponse().setBody("{\"status\":\"reviewing\"" + echo + "}");
+                        }
+                        return new MockResponse().setBody("{}");
+                    }
+                });
+                LocalCaptureSession saved = LocalCaptureSession.create(root, address, "written", 100);
+                saved.commit(new CaptureReviewStore.Pending(0, new byte[]{1, 2, 3}, "", 270, ""));
+                saved.acknowledge(saved.page(0));
+                saved.bindDocument(17);
+                saved.bindSession(7);
+                saved.setCaptureChecked();
+                saved.setPhase(LocalCaptureSession.Phase.ANALYSIS);
+                if (preUpgrade) {
+                    File file = new File(saved.directory(), "state.properties");
+                    java.util.Properties old = new java.util.Properties();
+                    try (var input = new java.io.FileInputStream(file)) { old.load(input); }
+                    old.remove("retake_mark");
+                    try (var out = new java.io.FileOutputStream(file)) { old.store(out, "pre-upgrade reading"); }
+                }
+                int accepted = echoedTarget == null ? 70 : echoedTarget;
+                long mark = preUpgrade ? 31L : 0L;
+                String finalize = "/v1/exam-sessions/7/finalize-reading?solve=background&target_score_percent=70&retake_mark=" + mark;
+                for (int selected : List.of(70, 100)) {
+                    Surface surface = new Surface();
+                    DocScanController controller = new DocScanController(context, surface, null,
+                            (state, lines, diagnostic) -> {}, new ClientIdentity("test", "test", "test"));
+                    try {
+                        controller.configureForLocalStart(address, "", 270);
+                        barrier(controller);
+                        controller.resumeLocalSession(saved.id(), selected, ok -> assertTrue(ok));
+                        waitForUpload(controller);
+                        LocalCaptureSession restored = LocalCaptureSession.load(root, saved.id());
+                        assertEquals(LocalCaptureSession.Phase.REVIEW, restored.phase());
+                        assertEquals(selected, restored.targetScorePercent());
+                        assertEquals(Integer.valueOf(accepted), controller.studyTargetFor(7));
+                        assertEquals(accepted, restored.reviewTargetPercent());
+                        assertEquals(Long.valueOf(mark), restored.retakeMark());
+                        assertEquals("reopening the review with a different selection never resubmits it",
+                                preUpgrade ? List.of("/v1/documents/17/finalize", "/v1/exam-sessions/7", finalize)
+                                        : List.of("/v1/documents/17/finalize", finalize), requests);
+                    } finally { controller.close(); }
+                }
+            }
+        }
+    }
+
+    @Test public void aRetakeReceiptStaysWithTheReplacementPagesAcrossRestartAndAStaleMarkIsNeverRebound() throws Exception {
+        for (Long receipt : java.util.Arrays.asList(47L, 2147483657L, null)) {
+            boolean stale = Long.valueOf(2147483657L).equals(receipt);
+            boolean retryReopen = Long.valueOf(47L).equals(receipt);
+            var loseFirstReceipt = new java.util.concurrent.atomic.AtomicBoolean(retryReopen);
+            Context context = RuntimeEnvironment.getApplication();
+            File root = new File(context.getFilesDir(), "local-scans");
+            List<String> requests = new java.util.concurrent.CopyOnWriteArrayList<>();
+            try (MockWebServer server = new MockWebServer()) {
+                String address = server.url("/").toString().replaceAll("/+$", "");
+                server.setDispatcher(new Dispatcher() {
+                    @Override public MockResponse dispatch(RecordedRequest request) {
+                        String path = request.getPath();
+                        requests.add(path);
+                        if (path.contains("/retake") && loseFirstReceipt.getAndSet(false))
+                            return new MockResponse().setResponseCode(503).setBody("{}");
+                        if (path.contains("/retake")) return new MockResponse().setBody(receipt == null
+                                ? "{}" : "{\"retake_mark\":" + receipt + "}");
+                        if (path.equals("/v1/exam-sessions/7")) return new MockResponse().setResponseCode(404).setBody("{}");
+                        if (path.contains("/finalize-reading")) return new MockResponse().setResponseCode(stale ? 409 : 200)
+                                .setBody(stale ? "{\"detail\":\"stale retake\"}" : "{\"status\":\"reviewing\"}");
+                        return new MockResponse().setBody("{}");
+                    }
+                });
+                LocalCaptureSession saved = LocalCaptureSession.create(root, address, "written", 100);
+                saved.bindDocument(17);
+                saved.bindSession(7);
+                long previousMark = receipt == null ? 0L : receipt - 1L;
+                if (receipt == null) saved.acknowledgeRetake(null); // A previous, older server supplied no mark.
+                else saved.setRetakeMark(previousMark);
+                String reopen = "/v1/exam-sessions/7/retake" + (receipt == null ? "" : "?retake_mark=" + previousMark);
+                List<String> opened = new java.util.ArrayList<>();
+                if (retryReopen) opened.add(reopen);
+                if (receipt == null) opened.add("/v1/exam-sessions/7");
+                opened.add(reopen);
+                opened.add("/v1/documents/17/pages");
+                saved.setRetakeReopen(true);
+                saved.commit(new CaptureReviewStore.Pending(0, new byte[]{4, 5, 6}, "", 270, ""));
+                saved.setCaptureChecked();
+                for (int run = retryReopen ? -1 : 0; run < 2; run++) {
+                    Surface surface = new Surface(); surface.holdForPage = true;
+                    DocScanController controller = new DocScanController(context, surface, null,
+                            (state, lines, diagnostic) -> {}, new ClientIdentity("test", "test", "test"));
+                    try {
+                        controller.configureForLocalStart(address, "", 270);
+                        barrier(controller);
+                        controller.resumeLocalSession(saved.id(), 70, ok -> assertTrue(ok));
+                        waitForUpload(controller);
+                        LocalCaptureSession restored = LocalCaptureSession.load(root, saved.id());
+                        if (run < 0) {
+                            assertTrue(restored.retakeReopen());
+                            assertEquals(Long.valueOf(previousMark), restored.retakeMark());
+                            assertEquals(List.of(reopen), requests);
+                            continue;
+                        }
+                        assertFalse(restored.retakeReopen());
+                        assertEquals(receipt, restored.retakeMark());
+                        assertEquals(opened, requests);
+                        if (run == 1) {
+                            controller.finishReading();
+                            waitForUpload(controller);
+                            String finalize = "/v1/exam-sessions/7/finalize-reading?solve=background&target_score_percent=70";
+                            List<String> expected = new java.util.ArrayList<>(opened);
+                            expected.add("/v1/documents/17/finalize");
+                            if (receipt == null) expected.add("/v1/exam-sessions/7");
+                            expected.add(receipt == null ? finalize : finalize + "&retake_mark=" + receipt);
+                            assertEquals(expected, requests);
+                            assertEquals(stale ? RelayState.ERROR : RelayState.REVIEW, controller.getState());
+                            assertEquals(Integer.valueOf(stale ? 100 : 70), controller.studyTargetFor(7));
+                        }
+                    } finally { controller.close(); }
+                }
+            }
+        }
+    }
+
+    @Test public void aPreLocalWrittenSessionResumedFromTheChooserPassesItsExplicitTarget() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        try (MockWebServer server = new MockWebServer()) {
+            String address = server.url("/").toString().replaceAll("/+$", "");
+            context.getSharedPreferences("docscan_relay", Context.MODE_PRIVATE).edit()
+                    .putString("server", address).putLong("document_id", 17).putLong("session_id", 7).apply();
+            server.enqueue(new MockResponse().setBody("{\"retake_mark\":9}"));
+            server.enqueue(new MockResponse().setBody("{\"status\":\"reviewing\",\"target_score_percent\":90}"));
+            server.enqueue(new MockResponse().setBody("{\"glasses_view\":{}}"));
+            DocScanController controller = new DocScanController(context, new Surface(), null,
+                    (state, lines, diagnostic) -> {}, new ClientIdentity("test", "test", "test"));
+            try {
+                controller.configureForLocalStart(address, "", 270);
+                barrier(controller);
+                controller.resumeLocalSession("", 70, ok -> assertTrue(ok));
+                barrier(controller);
+                assertEquals("/v1/exam-sessions/7", server.takeRequest().getPath());
+                RecordedRequest finish = server.takeRequest(3, TimeUnit.SECONDS);
+                assertNotNull(finish);
+                assertEquals("/v1/exam-sessions/7/finalize-reading?solve=background&target_score_percent=70&retake_mark=9", finish.getPath());
+                assertEquals(Integer.valueOf(90), controller.studyTargetFor(7));
+                assertTrue(server.takeRequest().getPath().startsWith("/v1/exam-sessions/7/review?"));
+                assertEquals(3, server.getRequestCount());
+            } finally { controller.close(); }
+        }
+    }
+
     @Test public void earlyMixedAudioCompletionDoesNotEndCaptureAndSurvivesRestartUntilImagesAreSubmitted() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         List<String> requests = new java.util.concurrent.CopyOnWriteArrayList<>();

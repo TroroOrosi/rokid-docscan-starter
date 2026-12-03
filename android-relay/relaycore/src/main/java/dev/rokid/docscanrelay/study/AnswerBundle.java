@@ -101,7 +101,7 @@ public final class AnswerBundle {
 
     /** An older server may ignore a new client's target; preserve its answers and explain the missing simulation. */
     public AnswerBundle forStudyTarget(Integer requested) throws JSONException {
-        if (requested == null || (studyReview == null ? requested == 100 : studyReview.target == requested)) return this;
+        if (studyReview != null || requested == null || requested == 100) return this;
         StudyReview unavailable = StudyReview.unavailable(requested, "指定した目標の復習結果が届いていません");
         return new AnswerBundle(sessionId, inputDigest, revision, items, analysisStage, availableStage, retake, comparing, unavailable);
     }

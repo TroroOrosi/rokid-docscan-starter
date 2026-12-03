@@ -41,6 +41,7 @@ final class LocalCaptureSession {
         state.setProperty("listening", Boolean.toString(!"written".equals(examType)));
         state.setProperty("exam_type", examType);
         state.setProperty("target_score_percent", Integer.toString(targetScorePercent));
+        state.setProperty("retake_mark", "0");
         state.setProperty("document", "0");
         state.setProperty("session", "0");
         state.setProperty("count", "0");
@@ -69,7 +70,9 @@ final class LocalCaptureSession {
                 throw new IOException("保存記録の番号が不正です");
             }
             result.phase();
-            if (!StudyReview.supportsTarget(result.targetScorePercent())) throw new IOException("目標得点率が不正です");
+            if (!StudyReview.supportsTarget(result.targetScorePercent()) || !StudyReview.supportsTarget(result.reviewTargetPercent()))
+                throw new IOException("目標得点率が不正です");
+            if (result.retakeMark() != null && result.retakeMark() < 0) throw new IOException("再撮影の受付番号が不正です");
             if (!java.util.List.of("written", "listening", "mixed").contains(result.examType())
                     || result.listening() != !"written".equals(result.examType())) throw new IOException("試験形式が不正です");
             Phase.valueOf(state.getProperty("resume_phase"));
@@ -177,9 +180,17 @@ final class LocalCaptureSession {
     synchronized boolean listening() { return Boolean.parseBoolean(state.getProperty("listening")); }
     synchronized String examType() { return state.getProperty("exam_type", listening() ? "listening" : "written"); }
     synchronized int targetScorePercent() { return Integer.parseInt(state.getProperty("target_score_percent", "100")); }
+    /** Last submission's target, for servers that omit the optional review in the answer bundle. */
+    synchronized int reviewTargetPercent() {
+        return Integer.parseInt(state.getProperty("review_target_percent", state.getProperty("target_score_percent", "100")));
+    }
     synchronized void setTargetScorePercent(int percent) throws IOException {
         if (!StudyReview.supportsTarget(percent)) throw new IOException("目標得点率が不正です");
-        if (targetScorePercent() != percent) update("target_score_percent", Integer.toString(percent));
+        if (targetScorePercent() == percent) return;
+        Properties next = copy();
+        if (sessionId() > 0) next.putIfAbsent("review_target_percent", Integer.toString(reviewTargetPercent()));
+        next.setProperty("target_score_percent", Integer.toString(percent));
+        save(next);
     }
     synchronized boolean mixed() { return "mixed".equals(examType()); }
     synchronized boolean audioComplete() { return Boolean.parseBoolean(state.getProperty("audio_complete", "false")); }
@@ -243,6 +254,21 @@ final class LocalCaptureSession {
      * booklet again before the first of them is sent (DocScanController.queueLocalUpload).
      */
     synchronized boolean retakeReopen() { return Boolean.parseBoolean(state.getProperty("retake.reopen", "false")); }
+    synchronized Long retakeMark() {
+        String mark = state.getProperty("retake_mark");
+        return mark == null ? null : Long.valueOf(mark);
+    }
+
+    synchronized void setRetakeMark(long mark) throws IOException { update("retake_mark", Long.toString(mark)); }
+
+    synchronized void acknowledgeRetake(Long mark) throws IOException {
+        Properties next = copy();
+        next.setProperty("retake.reopen", "false");
+        if (mark == null) next.remove("retake_mark");
+        else next.setProperty("retake_mark", Long.toString(mark));
+        save(next);
+    }
+
     synchronized void setRetakeReopen(boolean value) throws IOException {
         if (retakeReopen() != value) update("retake.reopen", Boolean.toString(value));
     }
@@ -264,9 +290,14 @@ final class LocalCaptureSession {
     }
 
     synchronized void setPhase(Phase phase) throws IOException {
+        setPhase(phase, null);
+    }
+
+    synchronized void setPhase(Phase phase, Integer reviewTarget) throws IOException {
         if (phase == Phase.CLOSED || phase() == Phase.CLOSED) throw new IOException("明示的な終了・再開が必要です");
         Properties next = copy();
         next.setProperty("phase", phase.name());
+        if (phase == Phase.REVIEW && reviewTarget != null) next.setProperty("review_target_percent", Integer.toString(reviewTarget));
         if (phase == Phase.REVIEW && phase() != Phase.REVIEW) next.setProperty("answers.pending", "true"); // answersPending()
         save(next);
     }

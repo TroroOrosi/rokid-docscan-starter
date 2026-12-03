@@ -239,7 +239,7 @@ public class CaptureInvariantsTest {
             answered(capture);
             org.junit.Assert.assertTrue(capture.controller.canRetakeAnswered(List.of(1)));
             org.junit.Assert.assertFalse("a page the reading does not hold", capture.controller.canRetakeAnswered(List.of(9)));
-            capture.controller.retakeAnswered(List.of(1));
+            capture.controller.retakeAnswered(List.of(1), 90);
             barrier(capture.controller);
             org.junit.Assert.assertEquals(List.of(2), capture.asked);
             org.junit.Assert.assertEquals(LocalCaptureSession.Phase.CAPTURE, capture.session.phase());
@@ -251,6 +251,8 @@ public class CaptureInvariantsTest {
             org.junit.Assert.assertEquals(RelayState.REVIEW, capture.controller.getState());
             org.junit.Assert.assertFalse(capture.session.retakeReopen());
             org.junit.Assert.assertFalse("nothing is waited for: the answers are on the glasses", capture.session.answersPending());
+            org.junit.Assert.assertEquals("leaving an untouched retake keeps the original answers' target",
+                    Integer.valueOf(100), capture.controller.studyTargetFor(23));
             org.junit.Assert.assertNull("the camera stops", capture.glasses.pageReady);
             org.junit.Assert.assertEquals(List.of(1, 2), photosOf(capture));
         }
@@ -261,11 +263,14 @@ public class CaptureInvariantsTest {
         try (Capture capture = new Capture()) {
             take(capture, 2);
             answered(capture);
-            capture.controller.retakeAnswered(List.of(1));
+            capture.controller.retakeAnswered(List.of(1), 70);
             barrier(capture.controller);
             for (String step : ONE_PAGE) assertStep(capture, step);
             org.junit.Assert.assertEquals(List.of(1, 3), photosOf(capture));
             org.junit.Assert.assertEquals(LocalCaptureSession.Phase.ANALYSIS, capture.session.phase());
+            org.junit.Assert.assertEquals("the updated booklet is queued with the newly selected target", 70, capture.session.targetScorePercent());
+            org.junit.Assert.assertEquals("the previous answers retain their target until submission is accepted",
+                    Integer.valueOf(100), capture.controller.studyTargetFor(23));
             org.junit.Assert.assertTrue(capture.session.retakeReopen());
             org.junit.Assert.assertFalse(capture.left);
         }

@@ -632,7 +632,8 @@ APP_VERSION = "0.95.0"
 #         a booklet is read again after a retake the bundle answers 409 "the answers are being made".
 # 1.57.0: the answer bundle's optional item field `uncertain` (true): the two reads of the booklet differ on this
 #         answer, or one of them alone gave it. With needs_review only.
-# 1.58.0: optional session target and separate study_review in the offline answer bundle.
+# 1.58.0: capture the chosen study target when a reading starts, return the weighted study_review separately,
+#         and identify each retake so a delayed request cannot start or change a later reading.
 API_VERSION = "1.58.0"
 
 # Matching algorithm identity. Bump when thresholds or hashing change so a

@@ -258,7 +258,17 @@ public final class DocScanApi {
      * then takes that page's place, and the two finalize calls end the capture as at the first end.
      */
     public JSONObject retakeSession(long sessionId) throws IOException, JSONException {
-        return postEmpty("/v1/exam-sessions/" + sessionId + "/retake");
+        return retakeSession(sessionId, null);
+    }
+
+    public JSONObject retakeSession(long sessionId, Long previousMark) throws IOException, JSONException {
+        if (previousMark != null && previousMark < 0) throw new IllegalArgumentException("invalid retake mark");
+        String mark = previousMark == null ? "" : "?retake_mark=" + previousMark;
+        return postEmpty("/v1/exam-sessions/" + sessionId + "/retake" + mark);
+    }
+
+    public JSONObject examSession(long sessionId) throws IOException, JSONException {
+        return get("/v1/exam-sessions/" + sessionId);
     }
 
     public JSONObject captureCheck(long documentId) throws IOException, JSONException {
@@ -298,8 +308,16 @@ public final class DocScanApi {
      * The phone watcher notifies the glasses when the complete bundle is ready.
      */
     public JSONObject finalizeReadingLocal(long sessionId) throws IOException, JSONException {
+        return finalizeReadingLocal(sessionId, null, null);
+    }
+
+    public JSONObject finalizeReadingLocal(long sessionId, Integer targetScorePercent, Long retakeMark) throws IOException, JSONException {
+        if (targetScorePercent != null && !StudyReview.supportsTarget(targetScorePercent)) throw new IllegalArgumentException("invalid target score");
+        if (retakeMark != null && retakeMark < 0) throw new IllegalArgumentException("invalid retake mark");
+        String target = targetScorePercent == null ? "" : "&target_score_percent=" + targetScorePercent;
+        String mark = retakeMark == null ? "" : "&retake_mark=" + retakeMark;
         return execute(new Request.Builder().url(baseUrl + "/v1/exam-sessions/" + sessionId
-                        + "/finalize-reading?solve=background")
+                        + "/finalize-reading?solve=background" + target + mark)
                 .post(RequestBody.create(new byte[0], EMPTY)), true);
     }
 

@@ -14,13 +14,11 @@ public final class StudyReview {
     private final JSONObject data;
     private final JSONObject examples;
     final String summary;
-    final long target;
 
     private StudyReview(JSONObject data, JSONObject examples, String summary) {
         this.data = data;
         this.examples = examples;
         this.summary = summary;
-        this.target = data.optLong("target_percent");
     }
 
     public static boolean supportsTarget(long percent) { return percent == 100 || percent == 90 || percent == 70; }

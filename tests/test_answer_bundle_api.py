@@ -621,12 +621,17 @@ def test_finalize_without_background_still_solves_before_returning(client, monke
     assert body["server_solved"] == 1 and "solving" not in body
 
 
-def _background_finalize_and_wait(client, session_id, done):
+def _background_finalize_and_wait(client, session_id, done, *, target=None):
     import time
 
     url = f"/v1/exam-sessions/{session_id}/answer-bundle"
-    body = client.post(f"/v1/exam-sessions/{session_id}/finalize-reading?solve=background").json()
+    params = {"solve": "background"}
+    if target is not None:
+        params["target_score_percent"] = target
+    body = client.post(f"/v1/exam-sessions/{session_id}/finalize-reading", params=params).json()
     assert body["solving"] == "background"
+    if target is not None:
+        assert body["target_score_percent"] == target
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         response = client.get(url)
@@ -649,10 +654,11 @@ def _replies(*rows):
 def test_study_score_from_session_through_finalized_offline_bundle(client, monkeypatch, target, awarded, percent):
     from app import main
 
+    previous = 70 if target == 100 else 100
     _, sid = _session_with(client, ["問1 長方形の周長を求めよ。\n問2 面積を求めよ。"],
-                           mode="mock", target_score_percent=target)
+                           mode="mock", target_score_percent=previous)
     url = f"/v1/exam-sessions/{sid}"
-    assert client.get(url).json()["target_score_percent"] == target
+    assert client.get(url).json()["target_score_percent"] == previous
     assert client.get(url + "/answer-bundle").status_code == 409
     monkeypatch.setenv("ROKID_SOLVER", "test-provider")
     calls = []
@@ -669,7 +675,8 @@ def test_study_score_from_session_through_finalized_offline_bundle(client, monke
         return replies
 
     monkeypatch.setattr(main, "_answer_all", answer_all)
-    bundle = _background_finalize_and_wait(client, sid, lambda items: all(i["status"] == "ready" for i in items))
+    bundle = _background_finalize_and_wait(client, sid, lambda items: all(i["status"] == "ready" for i in items),
+                                           target=target)
     first, second = bundle["items"]
     assert [first["answer"], second["answer"]] == ["14 cm", "12 cm²"]
     assert "example" not in second and "study_score" not in second
@@ -678,7 +685,9 @@ def test_study_score_from_session_through_finalized_offline_bundle(client, monke
                                       "examples": {second["question_id"]: example} if target < 100 else {}}
     # The durable latest solution and session settings survive a fresh API client and a repeated finalize.
     reopened = TestClient(main.app)
-    assert reopened.post(url + "/finalize-reading?solve=background").status_code == 200
+    retry = reopened.post(url + "/finalize-reading", params={"solve": "background", "target_score_percent": previous})
+    assert retry.json()["target_score_percent"] == target
+    assert reopened.get(url).json()["target_score_percent"] == target
     assert reopened.get(url + "/answer-bundle").json() == bundle
     assert calls == [target]
 
@@ -689,6 +698,26 @@ def test_study_setting_is_opt_in_and_scoped_to_permitted_sessions(client):
     for value in [80, "90", True, 70.5]:
         assert client.post("/v1/exam-sessions", json={"target_score_percent": value}).status_code in (400, 422)
     assert client.post("/v1/exam-sessions", json={"mode": "real", "target_score_percent": 90}).status_code == 400
+
+
+def test_finalize_target_validation_and_legacy_sessions(client):
+    _, sid = _session_with(client, [PAGE])
+    url = f"/v1/exam-sessions/{sid}/finalize-reading"
+    for value in ("80", "90.5", "true"):
+        assert client.post(url, params={"target_score_percent": value}).status_code == 422
+    assert "target_score_percent" not in client.post(url).json()
+    assert "target_score_percent" not in client.post(url, params={"target_score_percent": 90}).json()
+
+    _, sid = _session_with(client, [PAGE], mode="real")
+    url = f"/v1/exam-sessions/{sid}/finalize-reading"
+    for value in (70, 90):
+        assert client.post(url, params={"target_score_percent": value}).status_code == 400
+    result = client.post(url, params={"target_score_percent": 100}).json()
+    assert result["locked"] and "target_score_percent" not in result
+
+    _, sid = _session_with(client, [PAGE], exam_type="listening")
+    result = client.post(f"/v1/exam-sessions/{sid}/finalize-reading", params={"target_score_percent": 70}).json()
+    assert result["status"] == "reviewing" and "target_score_percent" not in result
 
 
 def test_retake_keeps_target_and_cannot_mix_grades_from_two_readings(client, monkeypatch):
@@ -718,6 +747,160 @@ def test_retake_keeps_target_and_cannot_mix_grades_from_two_readings(client, mon
     assert second["study_review"]["status"] == "unavailable"
     assert "earned_points" not in second["study_review"]
     assert second["items"][1]["answer"] == first["items"][1]["answer"]
+
+
+def test_new_retake_target_owns_its_scores_while_the_old_read_is_comparing(client, monkeypatch):
+    import threading
+    from app import main
+
+    doc, sid = _session_with(client, ["問1 長さ。\n問2 面積。"], target_score_percent=90)
+    url = f"/v1/exam-sessions/{sid}"
+    monkeypatch.setenv("ROKID_SOLVER", "test-provider")
+    showed_first, finish_comparison = threading.Event(), threading.Event()
+    calls = []
+
+    def answer(question):
+        calls.append(question.target_score_percent)
+        replies = _replies(("第1問", "問1", [1], "5 m"), ("第1問", "問2", [1], "6 m²"))
+        for _, result in replies:
+            result.extras["study_score"] = {"earned_points": 5, "max_points": 5, "estimated": False}
+        if len(calls) == 1:
+            return replies
+        if len(calls) == 2:
+            question.on_first_read(replies)
+            showed_first.set()
+            assert finish_comparison.wait(10)
+            return replies
+        # Only the first revised answer is present. The late comparison of the previous capture has
+        # supplied a full-credit score for the second row, which must not complete this retake's grade.
+        first = replies[0][1]
+        first.answer = "4 m"
+        first.extras["study_score"].update(earned_points=2, example={
+            "answer": "2 m", "cause": "辺を一辺だけ数えた", "knowledge": "同じ長さの辺",
+            "prevention": "対応する辺を両方数える",
+        })
+        return replies[:1]
+
+    def finalize(target, mark=None):
+        params = {"solve": "background", "target_score_percent": target}
+        if mark is not None:
+            params["retake_mark"] = mark
+        return client.post(url + "/finalize-reading", params=params)
+
+    monkeypatch.setattr(main, "_answer_all", answer)
+    assert client.get(url).json()["retake_mark"] == 0
+    _background_finalize_and_wait(client, sid, lambda items: all(i["status"] == "ready" for i in items), target=100)
+    first_retake = client.post(url + "/retake", params={"retake_mark": 0}).json()["retake_mark"]
+    assert first_retake > 0 and client.get(url).json()["retake_mark"] == first_retake
+    assert finalize(100).status_code == 409  # older client, retake document still open
+    assert client.post(url + "/retake").json()["retake_mark"] == first_retake
+    assert client.post(url + "/retake", params={"retake_mark": 0}).json()["retake_mark"] == first_retake
+    assert client.post(url + "/retake", params={"retake_mark": first_retake}).status_code == 409
+    assert client.post(f"/v1/documents/{doc}/finalize").status_code == 200
+    assert finalize(90, 0).status_code == 409  # the prior round arrives after the document was frozen
+    try:
+        assert finalize(100, first_retake).json()["target_score_percent"] == 100
+        assert showed_first.wait(5)
+        assert finalize(90, first_retake).json()["target_score_percent"] == 100
+        second_retake = client.post(url + "/retake", params={"retake_mark": first_retake}).json()["retake_mark"]
+        assert second_retake > first_retake
+        assert client.post(url + "/retake", params={"retake_mark": 0}).status_code == 409
+        assert client.post(f"/v1/documents/{doc}/finalize").status_code == 200
+        assert finalize(100, first_retake).status_code == 409
+        assert finalize(70, second_retake).json()["target_score_percent"] == 70
+        assert finalize(90, second_retake).json()["target_score_percent"] == 70
+        assert client.get(url + "/answer-bundle").status_code == 409
+    finally:
+        finish_comparison.set()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        response = client.get(url + "/answer-bundle")
+        if response.status_code == 200:
+            break
+        time.sleep(0.01)
+    assert response.status_code == 200
+    assert calls == [100, 100, 70]
+    bundle = response.json()
+    assert [i["answer"] for i in bundle["items"]] == ["4 m", "6 m²"]
+    assert bundle["study_review"]["target_percent"] == 70
+    assert bundle["study_review"]["status"] == "unavailable"
+    assert "earned_points" not in bundle["study_review"]
+    late_retake = client.post(url + "/retake", params={"retake_mark": first_retake})
+    assert late_retake.json()["already"] and late_retake.json()["retake_mark"] == second_retake
+    assert client.get(url + "/answer-bundle").json() == bundle
+
+
+def test_each_retake_has_a_new_mark_even_if_the_last_attempt_saved_no_new_solution(client, monkeypatch):
+    from app import db, main
+
+    doc, sid = _session_with(client, [PAGE])
+    url = f"/v1/exam-sessions/{sid}"
+    monkeypatch.setenv("ROKID_SOLVER", "test-provider")
+    calls = []
+
+    def answer(question):
+        calls.append(question.target_score_percent)
+        if len(calls) > 1:
+            raise ValueError("この撮り直しを読み取れませんでした")
+        return _replies(("第1問", "問1", [1], "4"))
+
+    monkeypatch.setattr(main, "_answer_all", answer)
+    _background_finalize_and_wait(client, sid, lambda items: bool(items), target=100)
+    with db.connect() as conn:
+        original_solution = conn.execute("SELECT MAX(id) FROM solutions").fetchone()[0]
+    first = client.post(url + "/retake").json()["retake_mark"]
+    assert client.post(f"/v1/documents/{doc}/finalize").status_code == 200
+    _background_finalize_and_wait(client, sid, lambda items: bool(items), target=90)
+    with db.connect() as conn:
+        assert conn.execute("SELECT MAX(id) FROM solutions").fetchone()[0] == original_solution
+        # A session started on a server that only stored the solution watermark can also resume.
+        state = json.loads(conn.execute("SELECT retake_json FROM exam_sessions WHERE id = ?", (sid,)).fetchone()[0])
+        del state["retake_mark"]
+        conn.execute("UPDATE exam_sessions SET retake_json = ? WHERE id = ?", (json.dumps(state), sid))
+    assert client.get(url).json()["retake_mark"] == first
+    second = client.post(url + "/retake").json()["retake_mark"]
+    assert second > first and client.get(url).json()["retake_mark"] == second
+    assert client.post(f"/v1/documents/{doc}/finalize").status_code == 200
+    delayed = client.post(url + "/finalize-reading", params={"solve": "background", "target_score_percent": 90,
+                                                             "retake_mark": first})
+    assert delayed.status_code == 409 and calls == [100, 90]
+    assert client.get(url).json()["phase"] == "reading"
+
+
+def test_finalize_recovery_before_any_deck_rows_reuses_the_original_target(client, monkeypatch):
+    import threading
+    from app import main
+
+    _, sid = _session_with(client, [PAGE])
+    url = f"/v1/exam-sessions/{sid}"
+    monkeypatch.setenv("ROKID_SOLVER", "codex-cli")
+    monkeypatch.setattr(main, "chatgpt_send_enabled", lambda: False)
+    finished = threading.Event()
+    worker = main._solve_deck_in_background
+
+    def observed_worker(*args):
+        try:
+            worker(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(main, "_solve_deck_in_background", observed_worker)
+    first = client.post(url + "/finalize-reading", params={"solve": "background", "target_score_percent": 90})
+    assert first.json()["target_score_percent"] == 90 and finished.wait(5)
+    assert client.get(url).json()["questions"] == []
+    calls = []
+
+    def answer(question):
+        calls.append(question.target_score_percent)
+        return _replies(("第1問", "問1", [1], "4"))
+
+    finished.clear()
+    monkeypatch.setenv("ROKID_SOLVER", "test-provider")
+    monkeypatch.setattr(main, "_answer_all", answer)
+    retried = client.post(url + "/finalize-reading", params={"solve": "background", "target_score_percent": 70})
+    assert retried.json()["target_score_percent"] == 90 and finished.wait(5)
+    assert calls == [90]
+    assert client.get(url + "/answer-bundle").json()["study_review"]["target_percent"] == 90
 
 
 def test_one_message_names_and_answers_the_whole_deck(client, monkeypatch):

@@ -1747,7 +1747,7 @@ public final class DocScanGlassActivity extends Activity
         UseLog.i(TAG, "retake_from_answers pages=" + reader.retakePages());
         retakeAskedAtMillis = elapsedMillis;
         backExit.reset();
-        controller.retakeAnswered(indexes);
+        controller.retakeAnswered(indexes, scoreTarget());
         return true;
     }
 

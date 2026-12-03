@@ -25,6 +25,7 @@ import java.util.function.BooleanSupplier;
 
 import dev.rokid.docscanglass.input.GlassesInputAction;
 import dev.rokid.docscanglass.input.GlassesInputNormalizer;
+import dev.rokid.docscanrelay.study.StudyReview;
 
 /** Serial state machine for capture -> OCR -> upload -> solve -> HUD review. */
 public final class DocScanController implements AutoCloseable {
@@ -67,6 +68,8 @@ public final class DocScanController implements AutoCloseable {
     private static final String KEY_NEXT_PAGE = "next_page";
     private static final String KEY_SESSION = "session_id";
     private static final String KEY_LOCAL_SESSION = "local_session";
+    private static final String KEY_LEGACY_TARGET = "legacy_target_percent";
+    private static final String KEY_LEGACY_REVIEW_TARGET = "legacy_review_target_percent";
     private static final String KEY_COMMITTED_PAGE = "committed_page_index";
     private static final String KEY_COMMITTED_JPEG_SHA256 = "committed_jpeg_sha256";
     private static final int NO_COMMITTED_PAGE = -1;
@@ -589,7 +592,13 @@ public final class DocScanController implements AutoCloseable {
 
     public Integer studyTargetFor(long serverSessionId) {
         LocalCaptureSession saved = localSession;
-        return saved != null && serverSessionId > 0 && saved.sessionId() == serverSessionId ? saved.targetScorePercent() : null;
+        if (serverSessionId <= 0) return null;
+        if (saved != null) return saved.sessionId() == serverSessionId ? saved.reviewTargetPercent() : null;
+        return serverSessionId == sessionId ? legacyTarget(KEY_LEGACY_REVIEW_TARGET) : null;
+    }
+
+    private Integer legacyTarget(String key) {
+        return preferences.contains(key) ? preferences.getInt(key, 100) : null;
     }
     public boolean hasSavedWorkflow() { return !savedCaptures().isEmpty(); }
     public boolean isListeningMode() { return listeningMode; }
@@ -712,7 +721,8 @@ public final class DocScanController implements AutoCloseable {
             try {
                 LocalCaptureSession next = LocalCaptureSession.create(localRoot, configuredServer, examType, targetScorePercent);
                 if (!preferences.edit().putString(KEY_LOCAL_SESSION, next.id()).remove(KEY_DOCUMENT)
-                        .remove(KEY_NEXT_PAGE).remove(KEY_SESSION).remove(KEY_COMMITTED_PAGE)
+                        .remove(KEY_NEXT_PAGE).remove(KEY_SESSION).remove(KEY_LEGACY_TARGET).remove(KEY_LEGACY_REVIEW_TARGET)
+                        .remove(KEY_COMMITTED_PAGE)
                         .remove(KEY_COMMITTED_JPEG_SHA256).commit()) throw new IOException("読取記録を選択できません");
                 // The previous session and its pending file stay in their original directory.
                 localSession = next;
@@ -769,6 +779,10 @@ public final class DocScanController implements AutoCloseable {
             try {
                 if (id.isEmpty()) {
                     if (localRestoreError != null) { fail(localRestoreError, null); selection.accept(false); return; }
+                    if (selectedTarget != null && !listeningMode && link.supportsLocalCaptureReview()) {
+                        if (!StudyReview.supportsTarget(selectedTarget)) throw new IOException("目標得点率が不正です");
+                        preferences.edit().putInt(KEY_LEGACY_TARGET, selectedTarget).apply();
+                    }
                     accepted = true;
                     selection.accept(true);
                     resumeNow(); return;
@@ -786,7 +800,7 @@ public final class DocScanController implements AutoCloseable {
                 if (!preferences.edit().putString(KEY_LOCAL_SESSION, saved.id()).commit()) {
                     throw new IOException("読取記録を選択できません");
                 }
-                if (selectedTarget != null && saved.sessionId() == 0) saved.setTargetScorePercent(selectedTarget);
+                if (selectedTarget != null && (!saved.listening() || saved.sessionId() == 0)) saved.setTargetScorePercent(selectedTarget);
                 saved.resume();
                 localSession = saved;
                 inspectionCaptures.clear();
@@ -1120,12 +1134,18 @@ public final class DocScanController implements AutoCloseable {
      * booklet takes pages again (queueLocalUpload), and after the end the booklet is read again with them.
      */
     public void retakeAnswered(List<Integer> pageIndexes) {
+        retakeAnswered(pageIndexes, null);
+    }
+
+    public void retakeAnswered(List<Integer> pageIndexes, Integer selectedTarget) {
         List<Integer> asked = new ArrayList<>(pageIndexes);
         try { serial.execute(() -> {
             LocalCaptureSession saved = localSession;
             if (!canRetakeAnswered(asked)) return;
-            try { saved.setRetakeReopen(true); }
-            catch (IOException error) { fail("撮り直しを保存できません", null); return; }
+            try {
+                if (selectedTarget != null && !saved.listening()) saved.setTargetScorePercent(selectedTarget);
+                saved.setRetakeReopen(true);
+            } catch (IOException error) { fail("撮り直しを保存できません", null); return; }
             retakeTouched = false;
             retakeFromAnswers = true;
             retakePagesNow(asked);
@@ -1686,7 +1706,7 @@ public final class DocScanController implements AutoCloseable {
                 nextPageIndex = max + 1;
                 persistWorkflow();
                 if ("ready".equals(status.optString("status"))) {
-                    sessionId = api.createExamSession(documentId, listeningMode)
+                    sessionId = api.createExamSession(documentId, listeningMode ? "listening" : "written", restoredWrittenTarget())
                             .getLong("session_id");
                     persistWorkflow();
                     handleFinalizedSession(
@@ -1717,7 +1737,52 @@ public final class DocScanController implements AutoCloseable {
     private JSONObject resumeAnalysis() throws Exception {
         if (listeningMode) api.attachDocumentAudio(sessionId);
         publish(RelayState.FINALIZING, List.of("解析を再開", "カメラ停止", ""), "Resuming analysis");
-        return link.supportsLocalCaptureReview() ? api.finalizeReadingLocal(sessionId) : api.finalizeReading(sessionId);
+        return finalizeRestoredReading();
+    }
+
+    private Integer restoredWrittenTarget() {
+        if (listeningMode || !link.supportsLocalCaptureReview()) return null;
+        LocalCaptureSession saved = localSession;
+        return saved == null ? legacyTarget(KEY_LEGACY_TARGET) : Integer.valueOf(saved.targetScorePercent());
+    }
+
+    private JSONObject finalizeRestoredReading() throws Exception {
+        if (!link.supportsLocalCaptureReview()) return api.finalizeReading(sessionId);
+        Integer target = restoredWrittenTarget();
+        Long mark = target == null ? null : studyRetakeMark(api, sessionId, localSession);
+        JSONObject result = api.finalizeReadingLocal(sessionId, target, mark);
+        Integer accepted = acceptedStudyTarget(result, target);
+        if (localSession == null && accepted != null && !"reading".equals(result.optString("status")))
+            preferences.edit().putInt(KEY_LEGACY_REVIEW_TARGET, accepted).apply();
+        return result;
+    }
+
+    /** An idempotent retry may return the target of a solve that was already running. */
+    private static Integer acceptedStudyTarget(JSONObject result, Integer requested) {
+        Object accepted = result.opt("target_score_percent");
+        if (requested != null && accepted instanceof Integer && StudyReview.supportsTarget((Integer)accepted)) return (Integer)accepted;
+        return requested;
+    }
+
+    private static Long retakeMark(JSONObject response) {
+        Object mark = response.opt("retake_mark");
+        if (!(mark instanceof Integer || mark instanceof Long) || ((Number)mark).longValue() < 0) return null;
+        return ((Number)mark).longValue();
+    }
+
+    /** Only pre-upgrade records and servers lacking a retake receipt need a lookup. Never replace a known mark. */
+    private static Long studyRetakeMark(DocScanApi destination, long sessionId, LocalCaptureSession saved) throws Exception {
+        Long known = saved == null ? null : saved.retakeMark();
+        if (known != null) return known;
+        Long mark;
+        try {
+            mark = retakeMark(destination.examSession(sessionId));
+        } catch (DocScanApi.ApiException unsupported) {
+            if (unsupported.getStatusCode() == 404 || unsupported.getStatusCode() == 405) return null;
+            throw unsupported;
+        }
+        if (mark != null && saved != null) saved.setRetakeMark(mark);
+        return mark;
     }
 
     public void captureNextPage() {
@@ -2610,10 +2675,11 @@ public final class DocScanController implements AutoCloseable {
                     // Asked twice it changes nothing, so a lost answer to this call is tried again like a page.
                     httpInProgress = true;
                     calls.begin("retake", -1, -1);
-                    destination.retakeSession(saved.sessionId());
+                    Long previousMark = saved.listening() ? null : studyRetakeMark(destination, saved.sessionId(), saved);
+                    JSONObject reopened = destination.retakeSession(saved.sessionId(), previousMark);
                     calls.end("ok", false);
                     httpInProgress = false;
-                    saved.setRetakeReopen(false);
+                    saved.acknowledgeRetake(retakeMark(reopened));
                 }
                 if ((page != null || saved.listening()) && saved.documentId() == 0) {
                     // An ambiguous create can leave an empty server document; images only use the durably bound ID.
@@ -2728,11 +2794,14 @@ public final class DocScanController implements AutoCloseable {
                     if (saved.listening() && !saved.mixed()) destination.attachDocumentAudio(saved.sessionId());
                     httpInProgress = true;
                     calls.begin("finalize_reading", -1, -1);
-                    finished = destination.finalizeReadingLocal(saved.sessionId());
+                    Integer requestedTarget = saved.listening() ? null : saved.targetScorePercent();
+                    Long mark = requestedTarget == null ? null : studyRetakeMark(destination, saved.sessionId(), saved);
+                    finished = destination.finalizeReadingLocal(saved.sessionId(), requestedTarget, mark);
                     calls.end("ok", false);
                     httpInProgress = false;
                     if (!closed) saved.setPhase("reading".equals(finished.optString("status"))
-                            ? LocalCaptureSession.Phase.CAPTURE : LocalCaptureSession.Phase.REVIEW);
+                            ? LocalCaptureSession.Phase.CAPTURE : LocalCaptureSession.Phase.REVIEW,
+                            acceptedStudyTarget(finished, requestedTarget));
                 }
                 if (!closed && saved.audioAttachPending()) {
                     // This binds the saved original idempotently; it never repeats stage-one submission.
@@ -3521,12 +3590,11 @@ public final class DocScanController implements AutoCloseable {
             api.scanStatus(documentId);
             api.finalizeDocument(documentId);
             if (sessionId == 0) {
-                sessionId = api.createExamSession(documentId, listeningMode).getLong("session_id");
+                sessionId = api.createExamSession(documentId, listeningMode ? "listening" : "written", restoredWrittenTarget()).getLong("session_id");
                 persistWorkflow();
             }
             if (listeningMode) api.attachDocumentAudio(sessionId);
-            JSONObject finished = link.supportsLocalCaptureReview()
-                    ? api.finalizeReadingLocal(sessionId) : api.finalizeReading(sessionId);
+            JSONObject finished = finalizeRestoredReading();
             handleFinalizedSession(
                     finished,
                     "Finalized exam session " + sessionId);
@@ -3894,6 +3962,8 @@ public final class DocScanController implements AutoCloseable {
                 .remove(KEY_DOCUMENT)
                 .remove(KEY_NEXT_PAGE)
                 .remove(KEY_SESSION)
+                .remove(KEY_LEGACY_TARGET)
+                .remove(KEY_LEGACY_REVIEW_TARGET)
                 .apply();
     }
 

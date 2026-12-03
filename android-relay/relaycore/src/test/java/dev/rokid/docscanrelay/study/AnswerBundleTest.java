@@ -31,6 +31,8 @@ public class AnswerBundleTest {
                 .put("max_points", 12).put("result_percent", 100).put("estimated", false)
                 .put("examples", new JSONObject()));
         AnswerBundle full = AnswerBundle.fromJson(data.toString());
+        assertSame("a later selection cannot replace an existing study result", full, full.forStudyTarget(70));
+        assertSame("the stored bundle still describes the originally accepted target", full, full.forStudyTarget(90));
         reader = new AnswerReader(full, 80, 4, String::length, true);
         assertEquals("目標得点率 100%\n結果 100%\n予想得点 12 / 12点", reader.page().sourceText);
         reader.forward();
