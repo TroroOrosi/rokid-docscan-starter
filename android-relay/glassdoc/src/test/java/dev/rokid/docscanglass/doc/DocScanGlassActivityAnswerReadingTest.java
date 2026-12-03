@@ -598,6 +598,96 @@ public class DocScanGlassActivityAnswerReadingTest {
         assertEquals(movedOffset, resumed.offset());
     }
 
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    public void practiceResultFromHttpShowsTheScoreThenCorrectAnswersAndOfflineMistakeDetails() throws Exception {
+        AnswerBundle baseline = new AnswerBundle(Long.toString(SESSION_ID), "a".repeat(64), 1,
+                List.of(AnswerItem.ready("g", "演習", "small", "問1", "11"),
+                        AnswerItem.ready("g", "演習", "large", "問2", "18 cm²")));
+        org.json.JSONObject example = new org.json.JSONObject().put("answer", "18 cm").put("cause", "面積に長さの単位を付けた")
+                .put("knowledge", "面積は二次元の量").put("prevention", "単位を掛け合わせて確認する");
+        org.json.JSONObject sample = new org.json.JSONObject(baseline.toJson()).put("study_review",
+                new org.json.JSONObject().put("target_percent", 70).put("status", "ready")
+                        .put("earned_points", 7.5).put("max_points", 10).put("result_percent", 75)
+                        .put("estimated", true).put("examples", new org.json.JSONObject().put("large", example)));
+        String fixture = System.getenv("ROKID_STUDY_BUNDLE_FIXTURE");
+        String body = fixture == null || fixture.isBlank() ? sample.toString() : new String(
+                java.nio.file.Files.readAllBytes(new File(fixture).toPath()), java.nio.charset.StandardCharsets.UTF_8);
+        org.json.JSONObject response = new org.json.JSONObject(body);
+        long session = response.getLong("session_id");
+        setField(controller, "sessionId", session);
+        server.setDispatcher(new Dispatcher() {
+            @Override public MockResponse dispatch(RecordedRequest request) {
+                if (("/v1/exam-sessions/" + session + "/answer-bundle").equals(request.getPath())) {
+                    answerBundleRequests.incrementAndGet();
+                    return json(body);
+                }
+                return new MockResponse().setResponseCode(404);
+            }
+        });
+        readyUpdate(activity, List.of("ready"), "study-review");
+        awaitTrue(() -> getField(activity, "reader") != null);
+        AnswerView view = (AnswerView)getField(activity, "answers");
+        AnswerReader reader = (AnswerReader)getField(activity, "reader");
+        view.layout(0, 0, 480, 640);
+        assertEquals("復習結果", reader.indexLabel());
+        org.json.JSONObject study = response.getJSONObject("study_review");
+        java.util.Map<String, StringBuilder> details = new java.util.HashMap<>();
+        StringBuilder canonical = new StringBuilder(), summary = new StringBuilder(), drawn = new StringBuilder();
+        android.graphics.Bitmap bitmap = android.graphics.Bitmap.createBitmap(480, 640, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas canvas = new android.graphics.Canvas(bitmap) {
+            @Override public void drawText(String text, float x, float y, android.graphics.Paint paint) {
+                drawn.append(text);
+                super.drawText(text, x, y, paint);
+            }
+        };
+        for (int i = 0; i < reader.pageCount(); i++) {
+            String page = view.getContentDescription().toString();
+            view.draw(canvas);
+            if (reader.indexLabel().equals("復習結果")) summary.append(page);
+            else if (reader.indexLabel().startsWith("誤答の復習")) {
+                String id = reader.positionQuestionId();
+                if (!details.containsKey(id)) {
+                    AnswerStore.Saved saved = awaitSavedState(filesDir, id, reader.offset());
+                    AnswerReader offline = new AnswerReader(saved.bundle, true);
+                    offline.restore(saved.questionId, saved.offset);
+                    offline.viewport(480, 8, String::length);
+                    assertTrue(offline.indexLabel().startsWith("誤答の復習"));
+                    assertEquals(id, offline.positionQuestionId());
+                    assertEquals(reader.current().answer, offline.current().answer);
+                }
+                details.computeIfAbsent(id, unused -> new StringBuilder()).append(page);
+            } else if (reader.indexLabel().startsWith("正答")) canonical.append(page);
+            invokeOnAction(GlassesInputAction.SWIPE_FORWARD);
+        }
+        bitmap.recycle();
+        assertEquals("復習結果", reader.indexLabel());
+        java.util.function.Function<String, String> score = key ->
+                new java.math.BigDecimal(study.optString(key)).stripTrailingZeros().toPlainString();
+        assertEquals("目標得点率 " + score.apply("target_percent") + "%\n結果 " + score.apply("result_percent")
+                + "%\n予想得点 " + score.apply("earned_points") + " / " + score.apply("max_points") + "点"
+                + (study.getBoolean("estimated") ? "（推定）" : ""), summary.toString());
+        org.json.JSONArray originals = response.getJSONArray("items");
+        for (int i = 0; i < originals.length(); i++) {
+            org.json.JSONObject item = originals.getJSONObject(i);
+            if (item.getString("status").equals("ready")) assertTrue(canonical.toString().contains(item.getString("answer")));
+        }
+        org.json.JSONObject examples = study.getJSONObject("examples");
+        assertTrue(examples.length() > 0);
+        assertEquals(examples.length(), details.size());
+        for (var entry : details.entrySet()) {
+            org.json.JSONObject expected = examples.getJSONObject(entry.getKey());
+            assertEquals("誤答例　" + expected.getString("answer") + "\n原因　" + expected.getString("cause")
+                    + "\n関連知識　" + expected.getString("knowledge") + "\n防ぎ方　" + expected.getString("prevention"),
+                    entry.getValue().toString());
+        }
+        assertTrue(drawn.toString().contains("目標得点率"));
+        assertTrue(drawn.toString().contains("誤答の復習"));
+        assertTrue(drawn.toString().contains("防ぎ方"));
+        assertFalse(canonical.toString().contains("誤答例　"));
+        assertEquals(1, answerBundleRequests.get());
+    }
+
     /** Arbitrary paper labels need no subject/year/answer-number input to reach the real reader. */
     @Test
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)

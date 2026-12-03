@@ -1,6 +1,7 @@
 package dev.rokid.docscanrelay;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -84,6 +85,22 @@ public class DocScanApiAnswerBundleTest {
             // ApiException composes "HTTP <code>: <detail>"
             // (DocScanApi.java:178), so match the detail, not the whole text.
             assertTrue(error.getMessage().contains("call finalize-reading first"));
+        }
+    }
+
+    @Test public void onlyAnExplicitStudyTargetChangesTheSessionCreationRequest() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            DocScanApi client = api(server);
+            server.enqueue(new MockResponse().setBody("{}"));
+            client.createExamSession(1, false);
+            assertFalse(new org.json.JSONObject(server.takeRequest().getBody().readUtf8()).has("target_score_percent"));
+            for (int target : java.util.List.of(100, 90, 70)) {
+                server.enqueue(new MockResponse().setBody("{}"));
+                client.createExamSession(1, "written", target);
+                RecordedRequest request = server.takeRequest();
+                assertEquals("/v1/exam-sessions", request.getPath());
+                assertEquals(target, new org.json.JSONObject(request.getBody().readUtf8()).getInt("target_score_percent"));
+            }
         }
     }
 

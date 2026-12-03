@@ -103,6 +103,7 @@ from .work_bridge import (
     WorkBrowserResultRejected, WorkConflict, WorkPending, WorkReadabilityRejected, WorkStore, configured_work_store,
 )
 from .subjects import detect_subject
+from .study_scoring import study_summary
 from .version import APP_VERSION, HUD_CONTRACT_VERSION, version_info
 
 # Routes that wait for ROKID_CHATGPT_SEND_ENABLED before they spend the operator's subscription. Work has its own gate.
@@ -1952,6 +1953,7 @@ class CreateExamSession(BaseModel):
     mode: str = "study"
     voice_enabled: bool = False
     subject_hint: str | None = None
+    target_score_percent: StrictInt | None = None
     # Document page-move型 exam (scan-free): bind to a finalized document and
     # navigate its pages by button. exam_type 筆記(written) ⇄ リスニング(listening);
     # answer_format マーク式(mark) ⇄ 記述式(written).
@@ -2175,6 +2177,11 @@ def _evidence_refs_storage_value(result) -> str | None:
 def create_exam_session(payload: CreateExamSession) -> dict:
     if payload.mode not in {"study", "mock", "real"}:
         raise HTTPException(status_code=400, detail="invalid mode")
+    if payload.target_score_percent not in (None, 100, 90, 70):
+        raise HTTPException(status_code=400, detail="target_score_percent must be 100, 90 or 70")
+    if payload.mode == "real" and payload.target_score_percent in (90, 70):
+        raise HTTPException(status_code=400, detail="mistake simulation is available only for study and mock review")
+    target = payload.target_score_percent if payload.mode != "real" else None
     if payload.exam_type not in _EXAM_TYPES:
         raise HTTPException(status_code=400, detail=f"exam_type must be one of {_EXAM_TYPES}")
     if payload.answer_format not in _ANSWER_FORMATS:
@@ -2197,8 +2204,8 @@ def create_exam_session(payload: CreateExamSession) -> dict:
             _require_dense_page_indexes(conn, payload.document_id)
         cur = conn.execute(
             "INSERT INTO exam_sessions "
-            "(mode, voice_enabled, subject_hint, document_id, exam_type, answer_format, analysis_stage) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "(mode, voice_enabled, subject_hint, document_id, exam_type, answer_format, analysis_stage, retake_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 payload.mode,
                 int(payload.voice_enabled),
@@ -2207,12 +2214,14 @@ def create_exam_session(payload: CreateExamSession) -> dict:
                 payload.exam_type,
                 payload.answer_format,
                 "reading" if payload.exam_type == "mixed" else "single",
+                json.dumps({"target_score_percent": target}) if target is not None else None,
             ),
         )
         conn.commit()
         return {
             "session_id": cur.lastrowid,
             "mode": payload.mode,
+            **({"target_score_percent": target} if target is not None else {}),
             "voice_enabled": payload.voice_enabled,
             "subject_hint": payload.subject_hint,
             "document_id": payload.document_id,
@@ -2513,9 +2522,11 @@ def get_exam_session(session_id: int) -> dict:
             }
         )
         deck_ids = {r["id"] for r in _deck_question_rows(conn, session_id)}
+        target = _study_target(session)
         return {
             "session_id": session_id,
             "locked": locked,
+            **({"target_score_percent": target} if target is not None else {}),
             "mode": session["mode"],
             "voice_enabled": bool(session["voice_enabled"]),
             "status": session["status"],
@@ -3662,7 +3673,7 @@ def _labels_alone(answer: str) -> str:
                      for line, match in zip(lines, found))
 
 
-def _answer_bundle_item(conn, group: dict, row) -> dict:
+def _answer_bundle_item(conn, group: dict, row, *, study_scores: dict | None = None, retake_mark: int = 0) -> dict:
     from .answer_diagrams import validate_diagrams
 
     sol = _latest_solution_row(conn, row["id"])
@@ -3679,6 +3690,10 @@ def _answer_bundle_item(conn, group: dict, row) -> dict:
         needs_input = metadata.get("answer_status") == "needs_input"
     except (ValueError, TypeError, AttributeError):
         metadata, needs_input = {}, False
+    question_id = f"q{row['id']}"
+    if study_scores is not None and sol is not None and sol["id"] > retake_mark:
+        # A row kept only from before a retake has no score in this simulation.
+        study_scores[question_id] = metadata.get("study_score")
     try:
         original_numbers = json.loads(row["structure_json"] or "{}").get("answer_no", [])
     except (ValueError, TypeError, AttributeError):
@@ -3744,7 +3759,7 @@ def _answer_bundle_item(conn, group: dict, row) -> dict:
     return {
         "group_id": group["id"],
         "group_label": group["label"][:120],
-        "question_id": f"q{row['id']}",
+        "question_id": question_id,
         "question_label": label[:120],
         "answer": answer if status in ("ready", "needs_review") else "",
         "status": status,
@@ -4228,15 +4243,26 @@ def _save_compared(conn, session_id: int, doc_id: int, placed: dict[int, int], e
     conn.commit()
 
 
+def _review_state(session) -> dict:
+    """Session-scoped review state. Older rows contain only the retake mark and state, or NULL."""
+    try:
+        data = json.loads(session["retake_json"] or "{}")
+    except (ValueError, TypeError, IndexError, KeyError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _study_target(session) -> int | None:
+    target = _review_state(session).get("target_score_percent")
+    return target if session["mode"] in ("study", "mock") and type(target) is int and target in (100, 90, 70) else None
+
+
 def _retake_round(session) -> dict | None:
     """The last time this booklet's pages were taken again after its answers were read (``exam_retake``); None for a
     booklet read once. ``mark`` is the newest answer on record when the retake was asked for: what was shown before
     it. ``state`` is "open" from then until the new reading's answers are saved or that reading has given up."""
-    try:
-        found = json.loads(session["retake_json"] or "null")
-    except (ValueError, TypeError, IndexError, KeyError):
-        return None
-    return found if isinstance(found, dict) and type(found.get("mark")) is int else None
+    found = _review_state(session)
+    return found if type(found.get("mark")) is int else None
 
 
 def _retake_open(session) -> bool:
@@ -4341,6 +4367,7 @@ def _answer_booklet(conn, session, session_id: int, doc_id: int) -> bool:
         question_id="booklet",
         page_numbers=[p["page_number"] for p in source_pages],
         answer_only=True,
+        target_score_percent=_study_target(session),
     )
     route, can_switch = _booklet_route(conn, session_id)
     try:
@@ -4435,7 +4462,8 @@ def _answer_booklet(conn, session, session_id: int, doc_id: int) -> bool:
                           "type": type(error).__name__}), flush=True)
         return True
 
-    if not _is_work(route):  # Work's replies are committed under its sealed job, in one piece
+    if not _is_work(route) and question.target_score_percent not in (90, 70):
+        # A simulation is tied to the completed booklet. Normal answers can still arrive on their first read.
         question.on_first_read = first_read
     failed: Exception | None = None
     for attempt in range(PRESEND_TRIES):
@@ -4702,6 +4730,8 @@ def _save_solution(conn, row, result, solver_name: str, *, commit: bool = True, 
             json.dumps(result.diagrams, ensure_ascii=False),
             json.dumps({**{k: result.extras.get(k)
                            for k in ("answer_status", "missing_material", "answer_no", "review_note")},
+                        **({"study_score": result.extras["study_score"]}
+                           if isinstance(result.extras.get("study_score"), dict) else {}),
                         # The other read's answer where two reads differ (codex-cli): shown beside this one.
                         **({"other_answer": result.extras["other_answer"]}
                            if isinstance(result.extras.get("other_answer"), str) else {}),
@@ -5204,7 +5234,7 @@ def exam_retake(session_id: int) -> dict:
         mark = conn.execute("SELECT COALESCE(MAX(id), 0) FROM solutions").fetchone()[0]
         conn.execute("UPDATE documents SET status = 'open' WHERE id = ?", (doc_id,))
         conn.execute("UPDATE exam_sessions SET status = 'open', retake_json = ? WHERE id = ?",
-                     (json.dumps({"mark": mark, "state": "open"}), session_id))
+                     (json.dumps({**_review_state(session), "mark": mark, "state": "open"}), session_id))
         conn.commit()
         print(json.dumps({"event": "retake", "session_id": session_id, "document_id": doc_id}), flush=True)
         return {"session_id": session_id, "document_id": doc_id, "already": False}
@@ -5605,8 +5635,11 @@ def _answer_snapshot(session_id: int, *, identify: bool) -> dict:
                 else "sending is not authorized" if gated
                 else "no problems were detected in this document",
             )
+        target = _study_target(session)
+        study_scores = {} if target is not None else None
+        retake_mark = again["mark"] if again else 0
         items = [
-            _answer_bundle_item(conn, group, row)
+            _answer_bundle_item(conn, group, row, study_scores=study_scores, retake_mark=retake_mark)
             for group in groups
             for row in group["items"]
         ]
@@ -5642,17 +5675,24 @@ def _answer_snapshot(session_id: int, *, identify: bool) -> dict:
         # and the glasses are told of a change by the revision alone.
         once = _read_once(conn, groups)
         comparing = once and session_id in _comparing
+        stage = _available_stage(session, items)
         bundle = {
             "schema_version": max((diagram_schema_version(i.get("diagrams", [])) for i in items), default=1),
             "session_id": str(session_id),
             "input_digest": _answer_input_digest(conn, session) if identify else "",
             "revision": _answer_revision(conn, session_id) + int(once and not comparing),
             "analysis_stage": session["analysis_stage"],
-            "available_stage": _available_stage(session, items),
+            "available_stage": stage,
             **({"comparing": True} if comparing else {}),
             **({"retake": retake} if retake else {}),
             "items": items,
         }
+        if target is not None:
+            if session["exam_type"] == "mixed" or session["audio_path"]:
+                bundle["study_review"] = {"target_percent": target, "status": "unavailable",
+                                          "reason": "音声を使う演習の採点には未対応です"}
+            else:
+                bundle["study_review"] = study_summary(target, items, study_scores, pending=comparing)
         _check_answer_bundle_capacity(bundle)
         return bundle
     finally:

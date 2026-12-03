@@ -42,6 +42,7 @@ public final class AnswerReader {
     private int pseudoPage;
     /** The reader stands on the retake screen; its place is kept as a neighbouring question. */
     private boolean onRetake;
+    private boolean onSummary;
 
     public AnswerReader(AnswerBundle bundle, float width, int lines, AnswerLayout.Measurer measurer) {
         this(bundle, width, lines, measurer, false);
@@ -99,12 +100,15 @@ public final class AnswerReader {
     private void firstScreen() {
         questionIndex = continuous ? questionOf[0] : 0;
         anchorOffset = 0;
-        onRetake = continuous && pseudoEntry == 0 && !bundle.retake.isEmpty();
+        onSummary = continuous && bundle.hasStudySummary();
+        onRetake = !onSummary && continuous && pseudoEntry == 0 && !bundle.retake.isEmpty();
     }
 
     /** A question that is not shown gives its place to the nearest shown one before it, else to the first screen. */
     private void settle() {
         if (!continuous) return;
+        onSummary = onSummary && bundle.hasStudySummary();
+        if (onSummary) return;
         onRetake = onRetake && !bundle.retake.isEmpty();
         if (onRetake) {
             questionIndex = questionOf[pseudoEntry];
@@ -121,6 +125,7 @@ public final class AnswerReader {
     public AnswerBundle bundle() { return bundle; }
     public boolean hasViewport() { return measurer != null; }
     public AnswerItem current() { return bundle.items.get(questionIndex); }
+    public String positionQuestionId() { return onSummary ? "" : current().questionId; }
     /** Capture pages (1-based) the wearer should photograph again. */
     public List<Integer> retakePages() { return bundle.retake; }
     /** The reader stands on the screen that lists them: there a double tap takes them, elsewhere it ends the writing. */
@@ -129,7 +134,13 @@ public final class AnswerReader {
     public boolean comparing() { return bundle.comparing; }
     /** What the index row names: the question at the top of the screen, or the screen that belongs to none. */
     public String indexLabel() {
+        if (onSummary) return "復習結果";
         if (onRetake) return RETAKE;
+        if (continuous && bundle.hasStudySummary() && entryOf[questionIndex] >= 0) {
+            String label = current().readingLabel();
+            if (hasViewport() && sectionAt(pageIndex).detailOffset > 0) return "誤答の復習　" + label;
+            if (current().status == AnswerItem.Status.READY) return "正答　" + label;
+        }
         return continuous && entryOf[questionIndex] < 0 ? "" : current().readingLabel();
     }
     public Screen screen() { return screen; }
@@ -230,12 +241,14 @@ public final class AnswerReader {
     private void reflowContinuous() {
         sections.clear();
         continuousPageCount = 0;
+        if (bundle.hasStudySummary()) addStudySection(-1, 0, bundle.studyReview.summary);
         int first = 0;
         while (first < questionOf.length) {
             boolean pseudo = first == pseudoEntry;
             int last = first;
             while (!pseudo && last + 1 < questionOf.length && last + 1 != pseudoEntry
-                    && bundle.items.get(questionOf[last]).diagrams.isEmpty()) last++;
+                    && bundle.items.get(questionOf[last]).diagrams.isEmpty()
+                    && !hasExample(last)) last++;
             StringBuilder text = new StringBuilder();
             int[] starts = new int[last - first + 1];
             int[] bodyStarts = new int[starts.length];
@@ -278,17 +291,21 @@ public final class AnswerReader {
             String sectionText = text.toString();
             // The line index may be large, so release the mutable text buffer first.
             text = null;
-            ContinuousSection section = new ContinuousSection(first, continuousPageCount, pseudo,
+            ContinuousSection section = new ContinuousSection(first, continuousPageCount, pseudo, 0,
                     AnswerLayout.paginate(sectionText, width, lines, measurer),
                     starts, bodyStarts, lastContentLength, diagrams);
             sections.add(section);
             continuousPageCount += section.pages.size() + diagrams.size();
+            if (!pseudo && hasExample(last)) {
+                String detail = bundle.studyReview.detail(bundle.items.get(questionOf[last]).questionId);
+                addStudySection(last, lastContentLength + diagrams.size() + 1, detail);
+            }
             first = last + 1;
         }
         pageIndex = onRetake ? pseudoPage : 0;
         if (onRetake) return;
         // Pages rise with the place in the display order, not with the bundle index.
-        int target = entryOf[questionIndex];
+        int target = onSummary ? -1 : entryOf[questionIndex];
         int low = 0;
         int high = continuousPageCount - 1;
         while (low <= high) {
@@ -300,6 +317,18 @@ public final class AnswerReader {
                 low = middle + 1;
             } else high = middle - 1;
         }
+    }
+
+    private boolean hasExample(int entry) {
+        return bundle.hasStudySummary() && bundle.studyReview.hasExample(bundle.items.get(questionOf[entry]).questionId);
+    }
+
+    /** Standalone pages keep study material and canonical answers apart even when they each fit on a single line. */
+    private void addStudySection(int entry, int offset, String text) {
+        List<AnswerLayout.Page> studyPages = AnswerLayout.paginate(text, width, lines, measurer);
+        sections.add(new ContinuousSection(entry, continuousPageCount, false, offset, studyPages,
+                new int[]{0}, new int[]{0}, text.length(), Collections.emptyList()));
+        continuousPageCount += studyPages.size();
     }
 
     /** "再撮影 3・8・9": a row ends between two page numbers, never inside one. */
@@ -319,7 +348,8 @@ public final class AnswerReader {
 
     private void selectContinuousPage() {
         ContinuousSection section = sectionAt(pageIndex);
-        questionIndex = questionOf[section.entry(pageIndex)];
+        onSummary = section.firstEntry < 0;
+        questionIndex = questionOf[onSummary ? 0 : section.entry(pageIndex)];
         anchorOffset = section.pseudo ? 0 : section.offset(pageIndex);
         onRetake = section.pseudo && !bundle.retake.isEmpty();
     }
@@ -342,18 +372,20 @@ public final class AnswerReader {
         final int firstPage;
         /** The screen that belongs to no question. */
         final boolean pseudo;
+        final int detailOffset;
         final List<AnswerLayout.Page> pages;
         final int[] starts;
         final int[] bodyStarts;
         final int lastContentLength;
         final List<AnswerDiagram> diagrams;
 
-        ContinuousSection(int firstEntry, int firstPage, boolean pseudo, List<AnswerLayout.Page> pages,
+        ContinuousSection(int firstEntry, int firstPage, boolean pseudo, int detailOffset, List<AnswerLayout.Page> pages,
                           int[] starts, int[] bodyStarts, int lastContentLength,
                           List<AnswerDiagram> diagrams) {
             this.firstEntry = firstEntry;
             this.firstPage = firstPage;
             this.pseudo = pseudo;
+            this.detailOffset = detailOffset;
             this.pages = pages;
             this.starts = starts;
             this.bodyStarts = bodyStarts;
@@ -382,15 +414,19 @@ public final class AnswerReader {
             int localPage = globalPage - firstPage;
             if (localPage >= pages.size()) return lastContentLength + 1 + localPage - pages.size();
             int start = pages.get(localPage).start;
-            return Math.max(0, start - bodyStarts[owner(start)]);
+            return detailOffset + Math.max(0, start - bodyStarts[owner(start)]);
         }
     }
 
     public boolean accept(AnswerBundle next) {
         if (!bundle.sessionId.equals(next.sessionId) || !bundle.inputDigest.equals(next.inputDigest)
                 || next.revision <= bundle.revision) return false;
+        // The final mixed booklet can introduce a score after a reading-only snapshot.
+        // Open it at the start; a wearer already paging through the answers keeps their place.
+        boolean openSummary = continuous && !bundle.hasStudySummary() && next.hasStudySummary()
+                && questionIndex == questionOf[0] && pageIndex == 0 && anchorOffset == 0 && !onRetake;
         boolean sameShape = next.items.size() == bundle.items.size();
-        boolean changed = continuous && !bundle.retake.equals(next.retake);
+        boolean changed = continuous && (!bundle.retake.equals(next.retake) || bundle.hasStudySummary() || next.hasStudySummary());
         for (int i = 0; sameShape && i < bundle.items.size(); i++) {
             AnswerItem old = bundle.items.get(i);
             AnswerItem item = next.items.get(i);
@@ -430,7 +466,7 @@ public final class AnswerReader {
             }
             bundle = next;
             arrange();
-            if (stay < 0) firstScreen();
+            if (stay < 0 || openSummary) firstScreen();
             else {
                 questionIndex = stay;
                 if (!here) anchorOffset = 0;
@@ -445,21 +481,28 @@ public final class AnswerReader {
         bundle = next;
         if (changed) {
             arrange();
-            settle();
+            if (openSummary) firstScreen(); else settle();
             reflow();
         }
         return true;
     }
 
     public void restore(String questionId, int offset) {
+        if (continuous && bundle.hasStudySummary() && "".equals(questionId)) {
+            firstScreen();
+            anchorOffset = Math.max(0, offset);
+            reflow();
+            return;
+        }
         for (int i = 0; i < bundle.items.size(); i++) {
             if (bundle.items.get(i).questionId.equals(questionId)) {
                 questionIndex = i;
                 anchorOffset = Math.max(0, offset);
                 onRetake = false;
+                onSummary = false;
                 // A reading not yet begun is saved as the bundle's first question at its start (AnswerStore.start):
                 // that is the first screen, wherever that question is shown.
-                if (i == 0 && anchorOffset == 0) firstScreen();
+                if (i == 0 && anchorOffset == 0 && !bundle.hasStudySummary()) firstScreen();
                 else settle();
                 reflow();
                 if (continuous || !hasViewport()) return;

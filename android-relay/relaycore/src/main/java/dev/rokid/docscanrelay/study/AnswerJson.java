@@ -141,12 +141,16 @@ final class AnswerJson {
 
     /** Only one item is materialized at a time, never a second whole-booklet tree. */
     static JSONObject item(JsonReader reader) throws IOException, JSONException {
-        Object value = value(reader, 0, new int[]{400_000});
+        return object(reader, false);
+    }
+
+    static JSONObject object(JsonReader reader, boolean studyReview) throws IOException, JSONException {
+        Object value = value(reader, 0, new int[]{400_000}, studyReview);
         if (!(value instanceof JSONObject)) throw new JSONException("invalid answer item");
         return (JSONObject) value;
     }
 
-    private static Object value(JsonReader reader, int depth, int[] remaining) throws IOException, JSONException {
+    private static Object value(JsonReader reader, int depth, int[] remaining, boolean studyReview) throws IOException, JSONException {
         if (depth > 10 || --remaining[0] < 0) throw new IOException("answer item nesting too large");
         switch (reader.peek()) {
             case BEGIN_OBJECT:
@@ -154,8 +158,9 @@ final class AnswerJson {
                 reader.beginObject();
                 while (reader.hasNext()) {
                     String name = reader.nextName();
-                    if (object.length() >= 32 || object.has(name)) throw new IOException("invalid answer fields");
-                    object.put(name, value(reader, depth + 1, remaining));
+                    int maxFields = studyReview && depth == 1 ? 2000 : 32; // examples is keyed by question ID.
+                    if (object.length() >= maxFields || object.has(name)) throw new IOException("invalid answer fields");
+                    object.put(name, value(reader, depth + 1, remaining, studyReview));
                 }
                 reader.endObject();
                 return object;
@@ -164,7 +169,7 @@ final class AnswerJson {
                 reader.beginArray();
                 while (reader.hasNext()) {
                     if (array.length() >= 1000) throw new IOException("answer array too large");
-                    array.put(value(reader, depth + 1, remaining));
+                    array.put(value(reader, depth + 1, remaining, studyReview));
                 }
                 reader.endArray();
                 return array;

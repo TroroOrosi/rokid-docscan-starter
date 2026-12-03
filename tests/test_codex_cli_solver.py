@@ -186,6 +186,251 @@ def _runs(calls):
     return [call for call in calls if call["args"][:1] == ["exec"] and not _locating(call) and not _outlining(call)]
 
 
+def _study_booklet():
+    readings = [
+        ("60 mL", 1, "毎分0.06 Lの流量をmLで表す。1 L＝1000 mL。"),
+        ("180 mL", 2, "問1と同じ流量で3分間に流れる量をmLで求める。"),
+        ("8 cm", 7, "一辺2 cmの正方形の周の長さを求める。前の流量とは独立。"),
+    ]
+    return {"questions": [
+        {"group": "第1問", "label": f"問{i}", "answer_no": [i], "pages": [i], "status": "ready", "answer": answer,
+         "study_basis": {"max_points": points, "estimated": False, "context": context}}
+        for i, (answer, points, context) in enumerate(readings, 1)]}
+
+
+def _study_mistakes():
+    return [
+        {"index": 1, "earned_points": 0, "estimated": False, "answer": "6 mL",
+         "cause": "リットルを100倍した。", "knowledge": "容量の単位換算", "prevention": "1 Lを1000 mLと書いてから掛ける。"},
+        {"index": 2, "earned_points": 0, "estimated": True, "answer": "18 mL",
+         "cause": "問1の6 mLをそのまま3倍した。", "knowledge": "前問の単位換算と流量", "prevention": "元の0.06 Lから再計算する。"},
+    ]
+
+
+@pytest.mark.parametrize("target,wrong_count", [(100, 0), (90, 1), (70, 2)])
+def test_study_review_runs_only_after_normal_answers_and_replays_the_whole_score(
+        codex, tmp_path, monkeypatch, target, wrong_count):
+    baseline = _study_booklet()
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("ROKID_CODEX_LOCATE", "0")
+    monkeypatch.setenv("FAKE_CODEX_REPLY", json.dumps(baseline))
+    mistakes = _study_mistakes()[:wrong_count]
+    monkeypatch.setenv("FAKE_CODEX_PARTS", json.dumps({"study-review.json": {"reply": json.dumps({"mistakes": mistakes})}}))
+    solver = codex_cli.CodexCliSolver()
+    question = _booklet(tmp_path, pages=3, target_score_percent=target)
+
+    replies = solver.answer_all(question=question)
+    assert [result.answer for _, result in replies] == [item["answer"] for item in baseline["questions"]]
+    scores = [result.extras["study_score"] for _, result in replies]
+    assert [s["max_points"] for s in scores] == [1, 2, 7]
+    assert sum(s["earned_points"] for s in scores) == target / 10
+    assert sum("example" in s for s in scores) == wrong_count
+    assert any(s["estimated"] for s in scores) == (target == 70)
+    assert all(result.extras.get("review_note") is None for _, result in replies)
+    runs = _runs(codex())
+    assert [r["reply_file"] for r in runs] == ["reply.json"] + (["study-review.json"] if wrong_count else [])
+    assert "Answer EVERY question" in runs[0]["args"][-1] and "study_basis" in runs[0]["args"][-1]
+    assert f"after normal solving is {target}%" in runs[0]["args"][-1]
+    if wrong_count:
+        request = runs[1]
+        assert request["started"] >= runs[0]["ended"] and not request["sizes"]
+        assert f"目標得点率{target}％" in request["stdin"] and "問題間の依存関係" in request["stdin"]
+        data = json.loads(request["stdin"].splitlines()[-1])
+        assert [row["context"] for row in data] == [item["study_basis"]["context"] for item in baseline["questions"]]
+        assert [row["answer"] for row in data] == ["60 mL", "180 mL", "8 cm"]
+        for mistake, score in zip(mistakes, scores):
+            assert score["example"] == {field: mistake[field] for field in ("answer", "cause", "knowledge", "prevention")}
+    monkeypatch.setenv("ROKID_CODEX_READS", "2")  # a later configuration must not revoke a completed review
+    assert solver.answer_all(question=question) == replies
+    assert len(_runs(codex())) == len(runs)
+
+
+def test_study_review_checks_whole_booklet_before_attaching_any_scores():
+    from app.solvers import study_review
+
+    question = Question(target_score_percent=70)
+    replies = codex_cli.CodexCliSolver._answers([_study_booklet()] * 2, question, {})
+    records = study_review.baseline(replies, 70)
+    first, second = _study_mistakes()
+    for malformed in ([], [first, first], [first, {**second, "index": 4}], [first, {**second, "index": True}],
+                      [first, {**second, "answer": "１８０ mL"}], [first, {**second, "earned_points": -1}],
+                      [first, {**second, "earned_points": 2}], [first, {**second, "cause": " "}],
+                      [first, {**second, "estimated": "false"}], [first, {**second, "earned_points": float("nan")}]):
+        assert not study_review.apply_scores(replies, records, 70, {"mistakes": malformed}, codex_cli._short)
+        assert all("study_score" not in result.extras for _, result in replies)
+
+
+def test_study_review_shows_a_carried_error_without_deducting_full_follow_through_credit_twice(
+        codex, tmp_path, monkeypatch):
+    from app.solvers import study_review
+
+    rows = _study_booklet()["questions"][:2]
+    rows[1]["study_basis"].update(max_points=9, follow_through_rule="問1の値で3倍の計算が正しければ問2は9点。")
+    first, second = _study_mistakes()
+    second.update(carry_from=1, earned_points=9, estimated=False)
+    baseline = {"questions": rows}
+    # Listing the dependent question first is permitted: indices identify actual causal order.
+    review = {"mistakes": [second, first]}
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("ROKID_CODEX_LOCATE", "0")
+    monkeypatch.setenv("FAKE_CODEX_REPLY", json.dumps(baseline))
+    monkeypatch.setenv("FAKE_CODEX_PARTS", json.dumps({"study-review.json": {"reply": json.dumps(review)}}))
+    question = _booklet(tmp_path, target_score_percent=90)
+    replies = codex_cli.CodexCliSolver().answer_all(question=question)
+    scores = [r.extras["study_score"] for _, r in replies]
+    assert [(s["earned_points"], s["max_points"], s["example"]["answer"]) for s in scores] == [
+        (0, 1, "6 mL"), (9, 9, "18 mL")]
+    assert [r.answer for _, r in replies] == ["60 mL", "180 mL"]
+    first_call, review_call = _runs(codex())
+    assert "follow_through_rule" in first_call["args"][-1]
+    assert "二重に減点しない" in review_call["stdin"] and rows[1]["study_basis"]["follow_through_rule"] in review_call["stdin"]
+
+    records = study_review.baseline(replies, 90)
+    assert not study_review.apply_scores(replies, records, 90, {"mistakes": [second]}, codex_cli._short)
+    assert not study_review.apply_scores(replies, records, 90, {"mistakes": [first, {**second, "carry_from": 2}]},
+                                         codex_cli._short)
+    del records[1]["follow_through_rule"]
+    assert not study_review.apply_scores(replies, records, 90, review, codex_cli._short)
+
+
+def test_study_review_failure_or_missing_weight_retains_the_correct_answers_without_resending(
+        codex, tmp_path, monkeypatch):
+    monkeypatch.setenv("ROKID_CODEX_LOCATE", "0")
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("FAKE_CODEX_REPLY", json.dumps(_study_booklet()))
+    monkeypatch.setenv("FAKE_CODEX_PARTS", json.dumps({"study-review.json": {"fail": "model unavailable"}}))
+    solver = codex_cli.CodexCliSolver()
+    question = _booklet(tmp_path, target_score_percent=70)
+    replies = solver.answer_all(question=question)
+    assert all("study_score" not in result.extras for _, result in replies)
+    assert solver.answer_all(question=question) == replies
+    assert [r["reply_file"] for r in _runs(codex())] == ["reply.json", "study-review.json"]
+    kept = solver._kept(question)
+    record = json.loads(kept.read_text(encoding="utf-8"))
+    assert record.pop("study_review_state") == "attempted"
+    kept.write_text(json.dumps(record), encoding="utf-8")  # legacy cache with unknown review outcome
+    assert solver.answer_all(question=question) == replies and len(_runs(codex())) == 2
+
+    missing = _study_booklet()
+    missing["questions"][0]["study_basis"]["max_points"] = None
+    monkeypatch.setenv("FAKE_CODEX_REPLY", json.dumps(missing))
+    # Same originals, new setting: this request must not pick up the earlier target's stored result.
+    question.target_score_percent = 90
+    replies = solver.answer_all(question=question)
+    assert [result.answer for _, result in replies] == ["60 mL", "180 mL", "8 cm"]
+    assert all("study_score" not in result.extras and not result.extras.get("review_note") for _, result in replies)
+    assert [r["reply_file"] for r in _runs(codex())] == ["reply.json", "study-review.json", "reply.json"]
+
+
+def test_study_review_resumes_only_an_unstarted_request_after_permission_returns(codex, tmp_path, monkeypatch):
+    solver = codex_cli.CodexCliSolver()
+    question = _booklet(tmp_path, pages=3, target_score_percent=70)
+    monkeypatch.setenv("ROKID_CODEX_LOCATE", "0")
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("FAKE_CODEX_REPLY", json.dumps(_study_booklet()))
+    monkeypatch.setenv("FAKE_CODEX_PARTS", json.dumps({"study-review.json": {"reply": json.dumps({"mistakes": _study_mistakes()})}}))
+    with monkeypatch.context() as paused:
+        decisions = iter([True, False])
+        paused.setattr(codex_cli, "chatgpt_send_enabled", lambda: next(decisions))
+        with pytest.raises(ChatGptWebSendNotAuthorized):
+            solver.answer_all(question=question)
+    kept = solver._kept(question)
+    assert json.loads(kept.read_text(encoding="utf-8"))["study_review_state"] == "pending"
+    assert [r["reply_file"] for r in _runs(codex())] == ["reply.json"]
+    result = solver.answer_all(question=question)
+    assert [r.extras["study_score"]["earned_points"] for _, r in result] == [0, 0, 7]
+    assert json.loads(kept.read_text(encoding="utf-8"))["study_review_state"] == "complete"
+    assert solver.answer_all(question=question) == result
+    assert [r["reply_file"] for r in _runs(codex())] == ["reply.json", "study-review.json"]
+
+
+def test_study_review_is_one_attempt_after_all_parts_and_the_independent_read(
+        codex, tmp_path, monkeypatch):
+    monkeypatch.setenv("ROKID_CODEX_READS", "2")
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+    monkeypatch.setenv("ROKID_CODEX_PARTS", "2")
+    monkeypatch.setenv("FAKE_CODEX_OUTLINE", json.dumps({"starts": [1, 3]}))
+    rows = _study_booklet()["questions"]
+    parts = {"reply-1-1.json": {"reply": json.dumps({"questions": rows[:2]})},
+             "reply-1-2.json": {"reply": json.dumps({"questions": rows[2:]})},
+             "study-review.json": {"reply": json.dumps({"mistakes": _study_mistakes()})}}
+    monkeypatch.setenv("FAKE_CODEX_REPLY", json.dumps({"questions": rows}))
+    monkeypatch.setenv("FAKE_CODEX_PARTS", json.dumps(parts))
+    replies = codex_cli.CodexCliSolver().answer_all(question=_booklet(tmp_path, pages=4, target_score_percent=70))
+    runs = _runs(codex())
+    assert sorted(run["reply_file"] for run in runs) == ["reply-1-1.json", "reply-1-2.json", "reply-2.json", "study-review.json"]
+    assert runs[-1]["started"] >= max(r["ended"] for r in runs[:-1])
+    assert [r.extras["study_score"]["earned_points"] for _, r in replies] == [0, 0, 7]
+
+
+def test_study_review_disputed_or_regrouped_point_allocations_are_estimates():
+    from app.solvers import study_review
+
+    whole = _grouped(((1, 2), "①、②"))
+    separate = _grouped(((1,), "①"), ((2,), "②"))
+    for q in whole["questions"]:
+        q["study_basis"] = {"max_points": 10, "estimated": False}
+    for q in separate["questions"]:
+        q["study_basis"] = {"max_points": 2, "estimated": False}
+    replies = codex_cli.CodexCliSolver._answers([whole, separate], Question(target_score_percent=100), {})
+    assert study_review.baseline(replies, 100) == [{"index": 1, "max_points": 10, "estimated": True}]
+
+
+def test_study_review_accepts_a_decimal_booklet_total_seen_only_on_an_overlapping_part():
+    from app.solvers import study_review
+
+    first, second, _ = _study_booklet()["questions"]
+    first["study_basis"]["max_points"] = 0.1
+    second["study_basis"]["max_points"] = 0.2
+    duplicate = {**first, "study_basis": {**first["study_basis"], "booklet_total": 0.3}}
+    joined = json.loads(codex_cli._joined(1, [(1, 1), (2, 2)], [
+        json.dumps({"questions": [first]}), json.dumps({"questions": [duplicate, second]})]))
+    assert len(joined["questions"]) == 2 and joined["questions"][0]["study_basis"]["booklet_total"] == 0.3
+    replies = codex_cli.CodexCliSolver._answers([joined], Question(target_score_percent=100), {}, requested_reads=1)
+    assert len(study_review.baseline(replies, 100, reads=[joined])) == 2
+
+    first["study_basis"]["booklet_total"] = 0.4
+    conflicting = json.loads(codex_cli._joined(1, [(1, 1), (2, 2)], [
+        json.dumps({"questions": [first]}), json.dumps({"questions": [duplicate, second]})]))
+    assert study_review.baseline(replies, 100, reads=[conflicting]) == []
+
+
+@pytest.mark.parametrize("first_total,second_total,first_last_weight", [(None, 10, 5), (8, 10, 5), (10, 10, 7)])
+def test_study_review_keeps_answers_and_skips_the_simulation_when_printed_total_disagrees(
+        codex, tmp_path, monkeypatch, first_total, second_total, first_last_weight):
+    # Even if the adopted read accounts for the printed 10, the second one accounts for only 8.
+    for environment, printed, last_weight in [("FAKE_CODEX_REPLY", first_total, first_last_weight),
+                                               ("FAKE_CODEX_REPLY_2", second_total, 5)]:
+        read = _study_booklet()
+        read["questions"][2]["study_basis"]["max_points"] = last_weight
+        if printed is not None:
+            read["questions"][1]["study_basis"]["booklet_total"] = printed
+        monkeypatch.setenv(environment, json.dumps(read))
+    monkeypatch.setenv("ROKID_CODEX_READS", "2")
+    monkeypatch.setenv("ROKID_CODEX_LOCATE", "0")
+    result = codex_cli.CodexCliSolver().answer_all(question=_booklet(tmp_path, pages=3, target_score_percent=70))
+    assert [r.answer for _, r in result] == ["60 mL", "180 mL", "8 cm"]
+    assert all("study_score" not in r.extras for _, r in result)
+    runs = _runs(codex())
+    assert sorted(r["reply_file"] for r in runs) == ["reply-1.json", "reply-2.json"]
+    assert all("study_basis.booklet_total" in r["args"][-1] and "Never use a section subtotal" in r["args"][-1] for r in runs)
+
+
+def test_study_review_cache_of_an_unfinished_comparison_cannot_be_scored_by_changing_the_read_count(
+        codex, tmp_path, monkeypatch):
+    monkeypatch.setenv("ROKID_CODEX_READS", "2")
+    monkeypatch.setenv("ROKID_CODEX_LOCATE", "0")
+    monkeypatch.setenv("FAKE_CODEX_REPLY", json.dumps(_study_booklet()))
+    monkeypatch.setenv("FAKE_CODEX_FAIL_2", "second read failed")
+    solver = codex_cli.CodexCliSolver()
+    question = _booklet(tmp_path, pages=3, target_score_percent=100)
+    before = solver.answer_all(question=question)
+    monkeypatch.setenv("ROKID_CODEX_READS", "1")
+    assert solver.answer_all(question=question) == before
+    assert all(result.extras.get("read_once") and "study_score" not in result.extras for _, result in before)
+    assert len(_runs(codex())) == 2
+
+
 def _outlining(call):
     return call["args"][:1] == ["exec"] and any(name.startswith("capture") for name in call.get("sizes", {}))
 

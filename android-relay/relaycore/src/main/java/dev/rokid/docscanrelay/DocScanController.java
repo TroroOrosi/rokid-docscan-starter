@@ -586,6 +586,11 @@ public final class DocScanController implements AutoCloseable {
 
     /** The startup screen can offer recovery without making an HTTP request. */
     public boolean hasLocalSession() { return localSession != null || localRestoreError != null; }
+
+    public Integer studyTargetFor(long serverSessionId) {
+        LocalCaptureSession saved = localSession;
+        return saved != null && serverSessionId > 0 && saved.sessionId() == serverSessionId ? saved.targetScorePercent() : null;
+    }
     public boolean hasSavedWorkflow() { return !savedCaptures().isEmpty(); }
     public boolean isListeningMode() { return listeningMode; }
     public boolean isMixedMode() { return mixedMode; }
@@ -695,13 +700,17 @@ public final class DocScanController implements AutoCloseable {
     }
 
     public void startLocalSession(String examType, java.util.function.Consumer<Boolean> selection) {
+        startLocalSession(examType, 100, selection);
+    }
+
+    public void startLocalSession(String examType, int targetScorePercent, java.util.function.Consumer<Boolean> selection) {
         serial.execute(() -> {
             if (!link.supportsLocalCaptureReview() || !requireApi() || captureLease.isUnresolved()
                     || state.isCaptureInProgress() || state == RelayState.AIMING || state == RelayState.FINALIZING
                     || localNetworkBusy || futureWatching || futureStopping || closed) { selection.accept(false); return; }
             boolean accepted = false;
             try {
-                LocalCaptureSession next = LocalCaptureSession.create(localRoot, configuredServer, examType);
+                LocalCaptureSession next = LocalCaptureSession.create(localRoot, configuredServer, examType, targetScorePercent);
                 if (!preferences.edit().putString(KEY_LOCAL_SESSION, next.id()).remove(KEY_DOCUMENT)
                         .remove(KEY_NEXT_PAGE).remove(KEY_SESSION).remove(KEY_COMMITTED_PAGE)
                         .remove(KEY_COMMITTED_JPEG_SHA256).commit()) throw new IOException("読取記録を選択できません");
@@ -747,6 +756,10 @@ public final class DocScanController implements AutoCloseable {
     }
 
     public void resumeLocalSession(String id, java.util.function.Consumer<Boolean> selection) {
+        resumeLocalSession(id, null, selection);
+    }
+
+    public void resumeLocalSession(String id, Integer selectedTarget, java.util.function.Consumer<Boolean> selection) {
         serial.execute(() -> {
             if (closed || localNetworkBusy || futureWatching || futureStopping || captureLease.isUnresolved() || state.isCaptureInProgress()
                     || state == RelayState.AIMING || state == RelayState.FINALIZING || !requireApi()) {
@@ -773,6 +786,7 @@ public final class DocScanController implements AutoCloseable {
                 if (!preferences.edit().putString(KEY_LOCAL_SESSION, saved.id()).commit()) {
                     throw new IOException("読取記録を選択できません");
                 }
+                if (selectedTarget != null && saved.sessionId() == 0) saved.setTargetScorePercent(selectedTarget);
                 saved.resume();
                 localSession = saved;
                 inspectionCaptures.clear();
@@ -2701,7 +2715,7 @@ public final class DocScanController implements AutoCloseable {
                     httpInProgress = false;
                     if (saved.sessionId() == 0) {
                         calls.begin("exam", -1, -1);
-                        JSONObject made = destination.createExamSession(saved.documentId(), saved.examType());
+                        JSONObject made = destination.createExamSession(saved.documentId(), saved.examType(), saved.targetScorePercent());
                         calls.end("ok", false);
                         saved.bindSession(made.getLong("session_id"));
                     }

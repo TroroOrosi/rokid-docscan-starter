@@ -12,6 +12,37 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 28, manifest = Config.NONE)
 public class ContinuousAnswerReaderTest {
+    @Test public void allMistakePagesKeepTheirLabelAndRestoreAcrossRevisionAndRetakeScreens() throws Exception {
+        AnswerBundle ordinary = new AnswerBundle("7", "a".repeat(64), 1,
+                List.of(AnswerItem.ready("g", "練習", "q", "問", "8")), "single", "complete", List.of(3), false);
+        org.json.JSONObject review = new org.json.JSONObject().put("target_percent", 90).put("status", "pending")
+                .put("reason", "配点を確認中");
+        org.json.JSONObject data = new org.json.JSONObject(ordinary.toJson()).put("study_review", review);
+        AnswerReader reader = new AnswerReader(AnswerBundle.fromJson(data.toString()), 10, 1, String::length, true);
+        assertTrue(reader.indexLabel().equals("復習結果"));
+        review.put("status", "ready").put("earned_points", 0).put("max_points", 2).put("result_percent", 0)
+                .put("estimated", false).put("examples", new org.json.JSONObject().put("q", new org.json.JSONObject()
+                        .put("answer", "6").put("cause", "項の符号を取り違えた").put("knowledge", "負数の加法")
+                        .put("prevention", "式に書き戻して確認する".repeat(6))));
+        data.put("revision", 2);
+        assertTrue(reader.accept(AnswerBundle.fromJson(data.toString())));
+        int details = 0;
+        boolean retake = false;
+        for (int i = 0; i < reader.pageCount(); i++) {
+            if (reader.indexLabel().startsWith("誤答の復習")) {
+                assertFalse(reader.onRetakeScreen());
+                String page = reader.page().sourceText;
+                reader.restore(reader.positionQuestionId(), reader.offset());
+                assertEquals(page, reader.page().sourceText);
+                details++;
+            }
+            retake |= reader.onRetakeScreen();
+            reader.forward();
+        }
+        assertTrue(details > 4);
+        assertTrue(retake);
+        assertEquals("復習結果", reader.indexLabel());
+    }
     @Test public void shortAnswersShareOneScreenAndLongDerivationsRemainReachable() {
         String derivation = "x=1\n" + "abcdefghijklmnopqrstuvwxyz".repeat(4);
         AnswerBundle bundle = new AnswerBundle("session", "a".repeat(64), 1, List.of(

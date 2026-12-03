@@ -1,5 +1,6 @@
 package dev.rokid.docscanrelay;
 
+import dev.rokid.docscanrelay.study.StudyReview;
 import java.io.*;
 import java.nio.file.Files;
 import java.security.MessageDigest;
@@ -26,14 +27,20 @@ final class LocalCaptureSession {
     }
 
     static LocalCaptureSession create(File root, String server, String examType) throws IOException {
+        return create(root, server, examType, 100);
+    }
+
+    static LocalCaptureSession create(File root, String server, String examType, int targetScorePercent) throws IOException {
         if (server == null || server.trim().isEmpty() || server.length() > 4096) throw new IOException("接続先が未設定です");
         if (!java.util.List.of("written", "listening", "mixed").contains(examType)) throw new IOException("試験形式が不正です");
+        if (!StudyReview.supportsTarget(targetScorePercent)) throw new IOException("目標得点率が不正です");
         File directory = new File(root, UUID.randomUUID().toString());
         Properties state = new Properties();
         state.setProperty("version", "1");
         state.setProperty("server", server);
         state.setProperty("listening", Boolean.toString(!"written".equals(examType)));
         state.setProperty("exam_type", examType);
+        state.setProperty("target_score_percent", Integer.toString(targetScorePercent));
         state.setProperty("document", "0");
         state.setProperty("session", "0");
         state.setProperty("count", "0");
@@ -62,6 +69,7 @@ final class LocalCaptureSession {
                 throw new IOException("保存記録の番号が不正です");
             }
             result.phase();
+            if (!StudyReview.supportsTarget(result.targetScorePercent())) throw new IOException("目標得点率が不正です");
             if (!java.util.List.of("written", "listening", "mixed").contains(result.examType())
                     || result.listening() != !"written".equals(result.examType())) throw new IOException("試験形式が不正です");
             Phase.valueOf(state.getProperty("resume_phase"));
@@ -168,6 +176,11 @@ final class LocalCaptureSession {
     synchronized String server() { return state.getProperty("server"); }
     synchronized boolean listening() { return Boolean.parseBoolean(state.getProperty("listening")); }
     synchronized String examType() { return state.getProperty("exam_type", listening() ? "listening" : "written"); }
+    synchronized int targetScorePercent() { return Integer.parseInt(state.getProperty("target_score_percent", "100")); }
+    synchronized void setTargetScorePercent(int percent) throws IOException {
+        if (!StudyReview.supportsTarget(percent)) throw new IOException("目標得点率が不正です");
+        if (targetScorePercent() != percent) update("target_score_percent", Integer.toString(percent));
+    }
     synchronized boolean mixed() { return "mixed".equals(examType()); }
     synchronized boolean audioComplete() { return Boolean.parseBoolean(state.getProperty("audio_complete", "false")); }
     synchronized void completeAudio() throws IOException { update("audio_complete", "true"); }

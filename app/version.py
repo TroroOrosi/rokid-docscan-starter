@@ -458,7 +458,8 @@ from __future__ import annotations
 #         fraction in lowest terms or not. (4) A request follows the service's own model list: the standard tier
 #         where the list gives the model no Fast one, the nearest effort it lists, and, when the model this was
 #         built on is refused, the first model the list ranks that is shown, takes images and holds a booklet.
-APP_VERSION = "0.94.0"
+# 0.95.0: post-exercise, point-weighted mistake examples beside the normal solutions.
+APP_VERSION = "0.95.0"
 
 # HTTP API envelope. Path prefix stays "/v1" until a breaking envelope change.
 # 1.2.0: /match responses gained the additive `ocr_similarity` field.
@@ -631,7 +632,8 @@ APP_VERSION = "0.94.0"
 #         a booklet is read again after a retake the bundle answers 409 "the answers are being made".
 # 1.57.0: the answer bundle's optional item field `uncertain` (true): the two reads of the booklet differ on this
 #         answer, or one of them alone gave it. With needs_review only.
-API_VERSION = "1.57.0"
+# 1.58.0: optional session target and separate study_review in the offline answer bundle.
+API_VERSION = "1.58.0"
 
 # Matching algorithm identity. Bump when thresholds or hashing change so a
 # re-index/eval is triggered. Mirrors thresholds in app/matching.py.
@@ -696,7 +698,8 @@ ANALYZER_API_VERSION = "1.0.0"
 #        identity and retain completed reading answers when audio arrives.
 # 1.10.0: optional vector styles, arcs and hatched polygons in answer diagrams.
 # 1.11.0: Solver.check() proves a route can answer now; check_sends says whether that is a real request.
-SOLVER_API_VERSION = "1.11.0"
+# 1.12.0: a booklet may request per-question points and an educational simulation.
+SOLVER_API_VERSION = "1.12.0"
 
 # Media-extractor plugin interface (formula/figure/graph/table).
 EXTRACTOR_API_VERSION = "1.0.0"
@@ -833,7 +836,8 @@ EXPLAINER_API_VERSION = "1.1.0"
 # taken is left by a double tap (not in its first second and a half), where that double tap used to do nothing.
 # Pages the phone asks for again before sending are waited for one minute without a page or a gesture; then the
 # booklet goes out as it is.
-GLASSES_VIEW_CONTRACT_VERSION = "1.54.0"
+# 1.55.0: the chooser cycles the study target and the reader shows scores and labeled examples.
+GLASSES_VIEW_CONTRACT_VERSION = "1.55.0"
 
 # Answer-area overlay payload (box + short answer; 2D image-anchored).
 # 1.1.0: added tracking metadata (tracking/fixed_ar/anchor_hint).

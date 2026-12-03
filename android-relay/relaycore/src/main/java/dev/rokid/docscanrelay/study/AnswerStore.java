@@ -26,7 +26,7 @@ public final class AnswerStore {
         public final boolean closed;
 
         private Saved(AnswerBundle bundle, String questionId, int offset, boolean closed) {
-            boolean found = false;
+            boolean found = bundle.hasStudySummary() && "".equals(questionId);
             for (AnswerItem item : bundle.items) if (item.questionId.equals(questionId)) found = true;
             if (!found || offset < 0 || offset > AnswerBundle.MAX_JSON_BYTES)
                 throw new IllegalArgumentException("invalid reader cursor");
@@ -44,7 +44,7 @@ public final class AnswerStore {
 
     /** Explicitly accepts the first result for a newly selected input/session. */
     public synchronized void start(AnswerBundle bundle) throws IOException {
-        write(new Saved(bundle, bundle.items.get(0).questionId, 0, false));
+        write(new Saved(bundle, bundle.initialQuestionId(), 0, false));
     }
 
     public synchronized void save(AnswerBundle bundle, String questionId, int offset, boolean closed)

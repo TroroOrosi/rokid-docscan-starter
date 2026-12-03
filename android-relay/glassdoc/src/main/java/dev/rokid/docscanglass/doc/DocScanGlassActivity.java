@@ -797,7 +797,8 @@ public final class DocScanGlassActivity extends Activity
                 startupSelection = Math.floorMod(startupSelection + step, count);
                 showStartupChoices();
             } else if (action == GlassesInputAction.SHORT_TAP) {
-                sleepDisplayNow();
+                if (scoreTargetSelected()) cycleScoreTarget();
+                else sleepDisplayNow();
             } else if (action == GlassesInputAction.BACK) {
                 startSelectedSession();
             }
@@ -966,8 +967,26 @@ public final class DocScanGlassActivity extends Activity
         List<String> options = new ArrayList<>(List.of("通常の読取", "合同英語（読解＋音声）", "リスニング"));
         if (controller.hasSavedWorkflow()) options.add("中断した読取");
         if (startupAnswers != null) options.add("前回の答案");
+        options.add(scoreTargetLabel());
         options.add(EXIT_OPTION);
         return options;
+    }
+
+    private static final String TARGET_SCORE = "target_score_percent";
+
+    private int scoreTarget() { return getPreferences(MODE_PRIVATE).getInt(TARGET_SCORE, 100); }
+
+    private String scoreTargetLabel() { return "復習の目標得点率 " + scoreTarget() + "%"; }
+
+    private boolean scoreTargetSelected() {
+        return startupCaptures == null && startupSelection == startupOptions().indexOf(scoreTargetLabel());
+    }
+
+    private void cycleScoreTarget() {
+        int current = scoreTarget();
+        int next = current == 100 ? 90 : current == 90 ? 70 : 100;
+        getPreferences(MODE_PRIVATE).edit().putInt(TARGET_SCORE, next).apply();
+        showStartupChoices();
     }
 
     private void showStartupChoices() {
@@ -989,7 +1008,8 @@ public final class DocScanGlassActivity extends Activity
         for (int index = 0; index < options.size(); index++) {
             lines.add((index == startupSelection ? "▶ " : "　 ") + options.get(index));
         }
-        lines.add("スワイプ選択・ダブルタップ開始");
+        lines.add(options.get(startupSelection).equals(scoreTargetLabel())
+                ? "タップで変更・スワイプで移動" : "スワイプ選択・ダブルタップ開始");
         hud.showChoices(lines, routeLine);
         askRoutes();
     }
@@ -1053,6 +1073,7 @@ public final class DocScanGlassActivity extends Activity
         }
         String selected = startupCaptures == null ? startupOptions().get(startupSelection) : "中断記録";
         backExit.reset();
+        if (selected.equals(scoreTargetLabel())) { cycleScoreTarget(); return; }
         if (EXIT_OPTION.equals(selected)) { exitSession(); return; }
         if ("中断した読取".equals(selected)) {
             startupCaptures = controller.savedCaptures();
@@ -1083,14 +1104,14 @@ public final class DocScanGlassActivity extends Activity
             listeningMode = saved.listening;
             mixedMode = saved.mixed;
             chooseCamera();
-            controller.resumeLocalSession(saved.id, this::onStartupSelected);
+            controller.resumeLocalSession(saved.id, scoreTarget(), this::onStartupSelected);
         } else {
             mixedMode = startupSelection == 1;
             listeningMode = mixedMode || startupSelection == 2;
             String examType = mixedMode ? "mixed" : listeningMode ? "listening" : "written";
             getPreferences(MODE_PRIVATE).edit().putBoolean("listening", listeningMode).putString("exam_type", examType).apply();
             chooseCamera();
-            controller.startLocalSession(examType, this::onStartupSelected);
+            controller.startLocalSession(examType, scoreTarget(), this::onStartupSelected);
         }
     }
 
@@ -1488,7 +1509,7 @@ public final class DocScanGlassActivity extends Activity
                 long getting = SystemClock.elapsedRealtime();
                 AnswerBundle bundle;
                 try {
-                    bundle = api.answerBundle(sessionId);
+                    bundle = api.answerBundle(sessionId).forStudyTarget(controller.studyTargetFor(sessionId));
                 } catch (Exception failed) {
                     UseLog.i(TAG, "answers_get ms=" + (SystemClock.elapsedRealtime() - getting) + " bytes=-1 revision=-1 result="
                             + UseLog.failure(failed));
@@ -1499,7 +1520,7 @@ public final class DocScanGlassActivity extends Activity
                 if (!isCurrentPowerGeneration(generationAtRequest) || writingDone || sessionClosed) return;
                 if (bundle.revision < requestedRevision) throw new IOException("requested answer revision unavailable");
                 answerFetchFailing = false;
-                String question = bundle.items.get(0).questionId;
+                String question = bundle.initialQuestionId();
                 int offset = 0;
                 long saving = SystemClock.elapsedRealtime();
                 if (saved != null && saved.bundle.sessionId.equals(bundle.sessionId)
@@ -1507,7 +1528,7 @@ public final class DocScanGlassActivity extends Activity
                     AnswerReader validation = new AnswerReader(saved.bundle, true);
                     validation.restore(saved.questionId, saved.offset);
                     if (!validation.accept(bundle)) throw new IOException("answer identity changed");
-                    question = validation.current().questionId;
+                    question = validation.positionQuestionId();
                     offset = validation.offset();
                     answerStore.save(bundle, question, offset, false);
                 } else answerStore.start(bundle);
@@ -2170,7 +2191,7 @@ public final class DocScanGlassActivity extends Activity
             return true;
         }
         AnswerBundle bundle = reader.bundle();
-        String questionId = reader.current().questionId;
+        String questionId = reader.positionQuestionId();
         int offset = reader.offset();
         Future<Boolean> queued;
         synchronized (answerPositionLock) {

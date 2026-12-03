@@ -1,6 +1,7 @@
 package dev.rokid.docscanrelay;
 
 import dev.rokid.docscanrelay.study.AnswerBundle;
+import dev.rokid.docscanrelay.study.StudyReview;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -273,12 +274,18 @@ public final class DocScanApi {
     }
 
     public JSONObject createExamSession(long documentId, String examType) throws IOException, JSONException {
+        return createExamSession(documentId, examType, null);
+    }
+
+    public JSONObject createExamSession(long documentId, String examType, Integer targetScorePercent) throws IOException, JSONException {
         if (!java.util.List.of("written", "listening", "mixed").contains(examType)) throw new IllegalArgumentException("invalid exam type");
+        if (targetScorePercent != null && !StudyReview.supportsTarget(targetScorePercent)) throw new IllegalArgumentException("invalid target score");
         JSONObject payload = new JSONObject()
                 .put("mode", "study")
                 .put("document_id", documentId)
                 .put("exam_type", examType)
                 .put("answer_format", "mark");
+        if (targetScorePercent != null) payload.put("target_score_percent", targetScorePercent);
         return postJson("/v1/exam-sessions", payload);
     }
 

@@ -135,6 +135,7 @@ from ..llm import extract_json
 from PIL import Image
 
 from ..source_bundle import MAX_SCALE, _readable, page_tiles, source_images
+from . import study_review
 from .base import Question, Solver, SolveResult
 from .chatgpt_web import (_ALL_TASK, _booklet_chat_key, _booklet_replies, ChatGptWebAuthenticationRequired,
                           ChatGptWebCheckFailed, ChatGptWebError, ChatGptWebModelMismatch, ChatGptWebRateLimit,
@@ -748,6 +749,14 @@ def _compared(first: list, second: list) -> list:
             # Under the first read's item: its answers may be out already, shown under the questions as it named
             # them (``answer_all``). Until 2026-11-18 the second read's item came along with its answer.
             result, note = match[1], _ONE_ANSWERED
+        basis = item.get("study_basis")
+        if _answered(result) and isinstance(basis, dict):
+            # Two reads can agree on every answer slot but group them into separately weighted questions.
+            # Only a one-to-one match can confirm this item's point allocation.
+            other_basis = match[0].get("study_basis") if match is not None else None
+            if (not isinstance(other_basis, dict) or other_basis.get("max_points") != basis.get("max_points")
+                    or other_basis.get("estimated") is not False):
+                result.extras["study_weight_disputed"] = True
         if note:
             result.extras["review_note"] = note
         merged.append((item, result))
@@ -764,6 +773,10 @@ def _compared(first: list, second: list) -> list:
     for after, _, pair in sorted(extra, key=lambda entry: entry[:2], reverse=True):
         merged.insert(after + 1, pair)  # where the second read had it: after the question before it there
     return merged
+
+
+def _read_count() -> int:
+    return 1 if (os.environ.get("ROKID_CODEX_READS") or "2").strip() == "1" else 2
 
 
 def _regions(reply: str, photos: int) -> tuple[dict[int, list[tuple[float, float, float, float, bool | None]]], set[int]]:
@@ -1158,7 +1171,9 @@ def _joined(number: int, spans: list[tuple[int, int]], texts: list[str]) -> str:
             if twin is not None:
                 dropped += 1
                 if twin[1] or not home:
+                    study_review.keep_printed_total(questions[twin[0]], item)
                     continue
+                study_review.keep_printed_total(item, questions[twin[0]])
                 questions[twin[0]] = None  # the earlier part listed a question of these pages: this one stays
                 known.remove(twin)
             if name:
@@ -1313,7 +1328,75 @@ class CodexCliSolver(Solver):
         key = _booklet_chat_key(question, None)
         if not key:
             return None
+        if question.target_score_percent is not None:
+            key += f":study:{question.target_score_percent}"
         return Path(config.DATA_DIR) / "codex-cli" / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+
+    @staticmethod
+    def _keep(path: Path, record: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(record, out, ensure_ascii=False)
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+    def _claim_study_request(self, kept: Path, reads: list) -> bool:
+        # Two workers can have observed the same pending record. A crash in this short claim leaves the marker
+        # in place: after that the outcome is ambiguous and a retry must keep the canonical answers.
+        claim = kept.with_suffix(".study-claim")
+        try:
+            claim.touch(exist_ok=False)
+        except FileExistsError:
+            return False
+        try:
+            record = json.loads(kept.read_text(encoding="utf-8"))
+            if record.get("study_review_state") != "pending" or record.get("reads") != reads:
+                return False
+            self._keep(kept, {**record, "study_review_state": "attempted"})
+            return True
+        finally:
+            claim.unlink(missing_ok=True)
+
+    def _score_review(self, question: Question, replies: list, record: dict, *, model: str, kept: Path | None) -> None:
+        target = question.target_score_percent
+        if target not in (100, 90, 70):
+            return
+        records = study_review.baseline(replies, target, reads=record.get("reads", [record]))
+        if not records:
+            return
+        # A saved pending request can still run after a restart or renewed permission. A paid request with an
+        # unknown outcome, including a legacy cached result without this state, is never sent again.
+        generate = target != 100 and record.get("study_review_state") == "pending"
+        try:
+            review = record.get("study_review")
+            if generate:
+                timeout, _ = _time_allowed(len(question.document_pages))
+                prompt = study_review.simulation_prompt(records, target)
+                with self._workplace(timeout) as (directory, environment):
+                    if not chatgpt_send_enabled():
+                        # The API's pre-send gate keeps the booklet resumable; all normal reads are already saved.
+                        raise ChatGptWebSendNotAuthorized("sending the study review is not authorized")
+                    if kept is not None and not self._claim_study_request(kept, record["reads"]):
+                        saved = json.loads(kept.read_text(encoding="utf-8"))
+                        if saved.get("reads") == record["reads"]:
+                            study_review.apply_scores(replies, records, target, saved.get("study_review"), _short)
+                        return
+                    text = self._exec(directory, environment, model=model,
+                                      effort=os.environ.get("ROKID_CODEX_EFFORT") or "high", images=[],
+                                      prompt=prompt, prompt_stdin=True,
+                                      timeout=timeout, schema=study_review.SIMULATION_SCHEMA, reply_name="study-review.json")
+                review = extract_json(text)
+            if not study_review.apply_scores(replies, records, target, review, _short):
+                return
+            if generate and kept is not None:
+                self._keep(kept, {**record, "study_review_state": "complete", "study_review": review})
+        except ChatGptWebSendNotAuthorized:
+            raise
+        except (ChatGptWebError, OSError, MemoryError, ValueError) as error:
+            _log_cause("codex_study_review_unavailable", error)
 
     def answer_all(self, *, question: Question) -> list:
         if not chatgpt_send_enabled():
@@ -1332,7 +1415,10 @@ class CodexCliSolver(Solver):
                 reads = stored["reads"] if isinstance(stored, dict) and "reads" in stored else [stored]
                 if isinstance(stored, dict) and stored.get("pages_reduced") is True:
                     extras["pages_reduced"] = True
-                return self._answers(reads, question, extras)
+                requested = stored.get("study_reads_requested") if isinstance(stored, dict) else None
+                replies = self._answers(reads, question, extras, requested_reads=requested)
+                self._score_review(question, replies, stored, model=extras["model"], kept=kept)
+                return replies
             except (ValueError, TypeError, IndexError):
                 pass
         if not self._signed_in():
@@ -1363,7 +1449,8 @@ class CodexCliSolver(Solver):
         for text in texts[len(handed):]:
             try:
                 data = extract_json(text)
-                _booklet_replies(data, subject=question.subject, extras=extras)
+                _booklet_replies(data, subject=question.subject, extras=extras,
+                                 study_basis=question.target_score_percent is not None)
             except ValueError as error:
                 unusable = error
                 _log_cause("codex_reply_unusable", error)
@@ -1372,27 +1459,33 @@ class CodexCliSolver(Solver):
         if not reads:
             raise ChatGptWebReplyIncomplete("no read by the Codex CLI gave a usable reply") from unusable
         replies = self._answers(reads, question, extras)
+        record = {"reads": reads, **({"pages_reduced": True} if extras.get("pages_reduced") else {})}
+        if question.target_score_percent is not None:
+            # A deliberately single read can be scored. An unfinished two-read comparison cannot.
+            # Preserve which happened even if the operator changes the setting before replay.
+            record["study_reads_requested"] = _read_count()
+        if question.target_score_percent in (90, 70):
+            record["study_review_state"] = "pending"
         if kept is not None:
-            kept.parent.mkdir(parents=True, exist_ok=True)
-            temporary = kept.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"reads": reads, **({"pages_reduced": True} if extras.get("pages_reduced") else {})},
-                                            ensure_ascii=False), encoding="utf-8")
-            os.replace(temporary, kept)
+            self._keep(kept, record)
+        self._score_review(question, replies, record, model=extras["model"], kept=kept)
         return replies
 
     @staticmethod
-    def _answers(reads: list, question: Question, extras: dict) -> list:
-        first = _booklet_replies(reads[0], subject=question.subject, extras=extras)
+    def _answers(reads: list, question: Question, extras: dict, *, requested_reads: int | None = None) -> list:
+        options = {"subject": question.subject, "extras": extras, "study_basis": question.target_score_percent is not None}
+        first = _booklet_replies(reads[0], **options)
         if len(reads) < 2:
-            if (os.environ.get("ROKID_CODEX_READS") or "2").strip() != "1":
+            if (requested_reads or _read_count()) != 1:
                 # Asked for twice and answered once (the other read failed, gave nothing usable or was ended):
                 # nothing was compared, and an unmarked answer otherwise means that two reads agree. The server says
                 # so once behind the answers.
                 for _, result in first:
-                    result.extras["read_once"] = True
+                    if isinstance(result, SolveResult):
+                        result.extras["read_once"] = True
             replies = first
         else:
-            replies = _compared(first, _booklet_replies(reads[1], subject=question.subject, extras=extras))
+            replies = _compared(first, _booklet_replies(reads[1], **options))
         # Until 2026-11-19 an answer that named a choice by a circled number of two digits always asked to be checked
         # on the paper, both reads agreeing or not (a word bank's soft labels were once read wrongly by both alike,
         # M-44 (17)). The option's words stand beside the label for that check, and the operator asked for answers
@@ -1402,7 +1495,8 @@ class CodexCliSolver(Solver):
     @staticmethod
     def _exec(directory: Path, environment: dict, *, model: str, effort: str, images: list[str], prompt: str,
               timeout: float, schema: dict | None = None, reply_name: str = "reply.json",
-              ephemeral: bool = True, running: list | None = None, cli: list[str] | None = None) -> str:
+              ephemeral: bool = True, running: list | None = None, cli: list[str] | None = None,
+              prompt_stdin: bool = False) -> str:
         """Run the CLI (``cli``: another binary than the one in use, to try it) once in ``directory`` on the image
         files named there; its reply text.
 
@@ -1425,19 +1519,20 @@ class CodexCliSolver(Solver):
         if schema is not None:
             (directory / "schema.json").write_text(json.dumps(schema), encoding="utf-8")
             command += ["--output-schema", "schema.json"]
-        command += ["-o", str(reply), prompt]
+        # The study request includes all the solved questions and can exceed the host's argument size.
+        command += ["-o", str(reply), "-" if prompt_stdin else prompt]
         for again_in in (*_RATE_WAITS, None):
             try:
                 process = subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                                           stdin=subprocess.DEVNULL)
+                                           stdin=subprocess.PIPE if prompt_stdin else subprocess.DEVNULL)
             except OSError as error:
                 raise ChatGptWebError(f"the Codex CLI could not start: {type(error).__name__}") from error
             if running is not None:
                 running.append(process)
             with process:  # as subprocess.run does it, which gives no hold on the process
                 try:
-                    stdout, stderr = process.communicate(timeout=timeout)
+                    stdout, stderr = process.communicate(input=prompt if prompt_stdin else None, timeout=timeout)
                 except subprocess.TimeoutExpired as error:
                     process.kill()
                     if os.name == "nt":
@@ -1924,7 +2019,8 @@ class CodexCliSolver(Solver):
     def _usable(read: concurrent.futures.Future, question: Question) -> bool:
         """Whether this finished read gave a reply an answer list can be made of, as ``answer_all`` judges it."""
         try:
-            _booklet_replies(extract_json(read.result()), subject=question.subject, extras={})
+            _booklet_replies(extract_json(read.result()), subject=question.subject, extras={},
+                             study_basis=question.target_score_percent is not None)
         except (ChatGptWebError, OSError, MemoryError, ValueError):
             return False
         return True
@@ -1988,7 +2084,8 @@ class CodexCliSolver(Solver):
             if said is not None and whole_long is not None and (not forced or parts_long is not None):
                 said["pages_reduced"] = True  # no read sees every page at its own size: the answers say so
             request = {"model": model, "effort": effort, "images": names, "timeout": timeout,
-                       "prompt": _ANSWER_ONLY_SYSTEM + "\n\n" + grey_note(question.document_pages) + _ALL_TASK + note}
+                       "prompt": _ANSWER_ONLY_SYSTEM + "\n\n" + grey_note(question.document_pages) + _ALL_TASK + note
+                       + study_review.basis_instructions(question.target_score_percent)}
             began = time.monotonic()
             # What stood between "answer this booklet" and the first request for answers, and how many of its
             # photos had been prepared ahead (``prepare``): the part of the wait that is not the model's reading.
@@ -2055,7 +2152,7 @@ class CodexCliSolver(Solver):
                                   "seconds": round(time.monotonic() - began, 1)}), flush=True)
                 return reply
 
-            if (os.environ.get("ROKID_CODEX_READS") or "2").strip() == "1":
+            if _read_count() == 1:
                 return [read(1, "reply.json")]
             # Two independent reads of the same images at the same time. Until 2026-11-17 the call returned when the
             # slower one ended: one read back at 150 s and the other hung held the wearer to the whole limit.

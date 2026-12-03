@@ -732,6 +732,40 @@ public class DocScanGlassActivityIntentTest {
         assertEquals(List.of("通常の読取", "合同英語（読解＋音声）", "リスニング"), modes.subList(0, 3));
     }
 
+    @Test public void chooserTapsCycleTheStudyTargetAndNewReadingsKeepTheSelectedValueOnDisk() throws Exception {
+        controller.close();
+        controller = new DocScanController(activity, new Surface(true), null, updates,
+                new ClientIdentity("test-glasses", "intent-test/1", "fake-camera"));
+        setField(activity, "controller", controller);
+        controller.configureForLocalStart(server.url("/").toString(), "", 180);
+        Shadows.shadowOf(activity.getApplication()).grantPermissions(android.Manifest.permission.CAMERA);
+        showChooser();
+        for (int i = 0; i < 3; i++) gesture(GlassesInputAction.SWIPE_FORWARD, 1000 + i * 300);
+        List<String> lines = org.robolectric.util.ReflectionHelpers.getField(hud, "lines");
+        assertTrue(lines.contains("▶ 復習の目標得点率 100%"));
+        for (int value : List.of(90, 70, 100, 90, 70)) {
+            gesture(GlassesInputAction.SHORT_TAP, android.os.SystemClock.elapsedRealtime());
+            lines = org.robolectric.util.ReflectionHelpers.getField(hud, "lines");
+            assertTrue(lines.toString(), lines.contains("▶ 復習の目標得点率 " + value + "%"));
+            assertFalse(hud.isBlank());
+        }
+        assertFalse(controller.hasLocalSession());
+        DocScanGlassActivity reopened = Robolectric.buildActivity(DocScanGlassActivity.class).get();
+        setField(reopened, "controller", controller);
+        java.lang.reflect.Method options = DocScanGlassActivity.class.getDeclaredMethod("startupOptions");
+        options.setAccessible(true);
+        assertTrue(((List<?>)options.invoke(reopened)).contains("復習の目標得点率 70%"));
+        for (int i = 0; i < 3; i++) gesture(GlassesInputAction.SWIPE_BACK, 5000 + i * 300);
+        gesture(GlassesInputAction.BACK, 6500);
+        awaitSerial();
+        String id = controller.savedCaptures().get(0).id;
+        java.util.Properties saved = new java.util.Properties();
+        try (var in = new java.io.FileInputStream(new File(activity.getFilesDir(), "local-scans/" + id + "/state.properties"))) {
+            saved.load(in);
+        }
+        assertEquals("70", saved.getProperty("target_score_percent"));
+    }
+
     @Test public void resumingKeepsActiveViewsAwakeButNeverKeepsWaitingOrCompletedSessionsAwake() throws Exception {
         android.provider.Settings.System.putInt(activity.getContentResolver(),
                 android.provider.Settings.System.SCREEN_OFF_TIMEOUT, 0);

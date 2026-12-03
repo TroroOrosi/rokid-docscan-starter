@@ -37,6 +37,7 @@ public final class AnswerBundle {
     public final List<Integer> retake;
     /** A second read is still being compared with these answers. */
     public final boolean comparing;
+    final StudyReview studyReview;
 
     public AnswerBundle(String sessionId, String inputDigest, long revision, List<AnswerItem> items) {
         this(sessionId, inputDigest, revision, items, "single", "complete");
@@ -49,6 +50,12 @@ public final class AnswerBundle {
 
     public AnswerBundle(String sessionId, String inputDigest, long revision, List<AnswerItem> items,
                         String analysisStage, String availableStage, List<Integer> retake, boolean comparing) {
+        this(sessionId, inputDigest, revision, items, analysisStage, availableStage, retake, comparing, null);
+    }
+
+    private AnswerBundle(String sessionId, String inputDigest, long revision, List<AnswerItem> items,
+                         String analysisStage, String availableStage, List<Integer> retake, boolean comparing,
+                         StudyReview studyReview) {
         this.sessionId = AnswerItem.identifier(sessionId);
         if (inputDigest == null || !inputDigest.matches("[a-f0-9]{64}") || revision < 1
                 || items == null || items.isEmpty() || items.size() > 2000) {
@@ -85,6 +92,18 @@ public final class AnswerBundle {
         if (chars > MAX_TEXT_CHARS) throw new IllegalArgumentException("answer bundle too large");
         this.items = Collections.unmodifiableList(new ArrayList<>(items));
         this.comparing = comparing;
+        this.studyReview = studyReview;
+    }
+
+    // The summary belongs to no question; the empty string can never be a valid AnswerItem identifier.
+    boolean hasStudySummary() { return studyReview != null && !intermediate(); }
+    public String initialQuestionId() { return hasStudySummary() ? "" : items.get(0).questionId; }
+
+    /** An older server may ignore a new client's target; preserve its answers and explain the missing simulation. */
+    public AnswerBundle forStudyTarget(Integer requested) throws JSONException {
+        if (requested == null || (studyReview == null ? requested == 100 : studyReview.target == requested)) return this;
+        StudyReview unavailable = StudyReview.unavailable(requested, "指定した目標の復習結果が届いていません");
+        return new AnswerBundle(sessionId, inputDigest, revision, items, analysisStage, availableStage, retake, comparing, unavailable);
     }
 
     public boolean fullyAnswered() {
@@ -109,6 +128,7 @@ public final class AnswerBundle {
                 throw new IllegalArgumentException("answer does not belong to this question");
             }
             next.set(i, replacement);
+            // Replacing a canonical answer invalidates the review of the previous answer set.
             return new AnswerBundle(sessionId, inputDigest, Math.addExact(revision, 1), next, analysisStage,
                     availableStage, retake, comparing);
         }
@@ -139,7 +159,9 @@ public final class AnswerBundle {
                 .name("revision").value(revision).name("analysis_stage").value(analysisStage)
                 .name("available_stage").value(availableStage).name("retake").beginArray();
         for (Integer page : retake) writer.value(page);
-        writer.endArray().name("comparing").value(comparing).name("items").beginArray();
+        writer.endArray().name("comparing").value(comparing);
+        if (studyReview != null) studyReview.write(writer.name("study_review"));
+        writer.name("items").beginArray();
         for (AnswerItem item : items) {
             writer.beginObject().name("group_id").value(item.groupId).name("group_label").value(item.groupLabel)
                     .name("question_id").value(item.questionId).name("question_label").value(item.questionLabel)
@@ -182,6 +204,7 @@ public final class AnswerBundle {
         List<Integer> retake = new ArrayList<>();
         boolean comparing = false;
         List<AnswerItem> items = null;
+        JSONObject review = null;
         long characters = 0;
         Set<String> fields = new HashSet<>();
         reader.beginObject();
@@ -205,6 +228,7 @@ public final class AnswerBundle {
                     reader.endArray();
                     break;
                 case "comparing": comparing = AnswerJson.flag(reader); break;
+                case "study_review": review = AnswerJson.object(reader, true); break;
                 case "items":
                     items = new ArrayList<>();
                     reader.beginArray();
@@ -230,7 +254,20 @@ public final class AnswerBundle {
         reader.endObject();
         if (schema != SCHEMA_VERSION && schema != 2 && schema != 3)
             throw new IllegalArgumentException("unsupported answer schema");
-        return new AnswerBundle(session, digest, revision, items, stage, available, retake, comparing);
+        StudyReview studyReview = null;
+        if (review != null && items != null) {
+            Set<String> ids = new HashSet<>();
+            for (AnswerItem item : items) if (!item.notice()) ids.add(item.questionId);
+            try {
+                studyReview = StudyReview.parse(review, ids);
+            } catch (JSONException invalidReview) {
+                // A broken optional example must never prevent the booklet's ordinary answers from being read.
+                int target = review.optInt("target_percent");
+                if (StudyReview.supportsTarget(target))
+                    studyReview = StudyReview.unavailable(target, "復習データを読み取れません");
+            }
+        }
+        return new AnswerBundle(session, digest, revision, items, stage, available, retake, comparing, studyReview);
     }
 
     private static boolean flag(JSONObject object, String key) throws JSONException {

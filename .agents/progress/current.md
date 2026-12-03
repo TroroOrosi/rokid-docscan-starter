@@ -1,5 +1,9 @@
 # 再開入口：次のセッションはここだけ読めば始められる
 
+**12/04 演習後の誤答シミュレーション**　初期100→90→70の設定をグラスに保存。Codexが筆記の通常解答を確定してから復習用の誤答を生成し、サーバーが配点・部分点を集計します。
+- PCの自作問題で `py -3.12 -B -X utf8 data/device-setup/reports/study-review/study_trial.py` → `PASS stand-in pc-bundle.json`（7/10点）。同じJSONをAndroidのActivityで描画し、正答・誤答・解説を照合。Gradle全体1175件、失敗0。通常のAndroid APKは0.45.0。
+- Runs on: 実GPTの教育的妥当性とグラス実機表示は個別承認待ち。PC検証の画像・応答・試行コマンドは `data/device-setup/reports/study-review/`。
+
 最終更新: 2026-12-04 01:25 Claude（最新は下の先頭の項目）。以下は 11/10 時点の要約：本人依頼（Work使用量枯渇時にChat GPT-6 Extra Highへ切替、合理性の点検、実機反映・PR管理の全権限）を実施。サーバ：Workの利用制限返答・途中で切れた最終返答・送信前の操作不能でChatへ自動切替（経路はdeck行に保存、結果不明・判読/照合不合格・録音段は切替えない）。グラス：準備10秒期限切れ（撮影要求前）でセッション全体が止まる欠陥を修正。PC：`py -3.12 -B -X utf8 -m pytest -q tests` → 2557 passed/4 skipped、`py -3.12 -B -X utf8 -m ruff check .` → All checks passed!、`gradlew --no-daemon test testDebugUnitTest assembleDebug` → BUILD SUCCESSFUL・861件/失敗0（PageChangeLumaTestはPython全体と並行実行した1回だけ失敗、単独と再実行は通過）。独立レビューの指摘4件を反映。
 
 **Codex のみの経路、解答用紙の形式、ファームウェア 1.30.012 の確認、数学B の保存頁の読み直し（12/03。本人（要旨）：実際に使用してきたので確認すること／解答用紙もスキャンされたらその形式に合わせる（問題と一体のこともある）／経路を Codex のみにし、アップデートと仕様変更に対応できるように／試しに、失敗した数学B をもう一度スキャンする）。** 記録は §M-46。

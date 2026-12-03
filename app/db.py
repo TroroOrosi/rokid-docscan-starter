@@ -214,8 +214,8 @@ _EXAM_SESSION_MIGRATIONS = (
     ("audio_path", "TEXT"),
     ("transcript", "TEXT"),
     ("analysis_stage", "TEXT NOT NULL DEFAULT 'single'"),
-    # The last time pages were taken again after the answers were read (main._retake_round); NULL for a booklet
-    # read once.
+    # Per-session review state. The original field stores the last retake mark and state.
+    # A client that selects a study target stores it here even before a retake.
     ("retake_json", "TEXT"),
 )
 

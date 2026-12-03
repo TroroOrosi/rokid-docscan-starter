@@ -2593,7 +2593,7 @@ def _booklet_chat_key(question, audio) -> str | None:
 
 
 def _booklet_replies(data, *, subject, extras, stage="single", question_ids=None,
-                     transport_fields=()) -> list[tuple[dict, SolveResult | Exception | None]]:
+                     transport_fields=(), study_basis=False) -> list[tuple[dict, SolveResult | Exception | None]]:
     """Validate the envelope once; retain each question's own answer failure."""
     items = data.get("questions") if isinstance(data, dict) else None
     if not isinstance(items, list) or not 1 <= len(items) <= 300 or any(not isinstance(item, dict) for item in items):
@@ -2628,7 +2628,11 @@ def _booklet_replies(data, *, subject, extras, stage="single", question_ids=None
         try:
             if invalid_label:
                 raise ValueError("invalid printed question label")
-            result = answer_sheet_result(item, subject=subject, extras=dict(extras))
+            # Only a scored study request asks the reader for separate grading evidence.
+            # Keep the original item identity for the two-read comparison and the server.
+            answer_fields = ({k: v for k, v in item.items() if k != "study_basis"}
+                             if study_basis else item)
+            result = answer_sheet_result(answer_fields, subject=subject, extras=dict(extras))
         except ValueError as error:
             result = error
         replies.append((item, result))

@@ -81,6 +81,8 @@ class Question:
     # while the other read is still running; what ``answer_all`` returns afterwards carries the same item objects for
     # the same questions. Routes that answer once never call it.
     on_first_read: Callable[[list], None] | None = None
+    # Set by a study client requesting a scored review of the finished booklet.
+    target_score_percent: int | None = None
 
 
 @dataclass

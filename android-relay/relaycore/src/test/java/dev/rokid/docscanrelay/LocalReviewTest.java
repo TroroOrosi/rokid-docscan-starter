@@ -983,17 +983,21 @@ public class LocalReviewTest {
     @Test public void earlyMixedAudioCompletionDoesNotEndCaptureAndSurvivesRestartUntilImagesAreSubmitted() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         List<String> requests = new java.util.concurrent.CopyOnWriteArrayList<>();
+        var submitted = new java.util.concurrent.atomic.AtomicReference<String>();
         try (MockWebServer server = new MockWebServer()) {
             server.setDispatcher(new Dispatcher() {
                 @Override public MockResponse dispatch(RecordedRequest request) {
                     requests.add(request.getPath());
                     if ("/v1/documents".equals(request.getPath())) return new MockResponse().setBody("{\"document_id\":17}");
-                    if ("/v1/exam-sessions".equals(request.getPath())) return new MockResponse().setBody("{\"session_id\":7}");
+                    if ("/v1/exam-sessions".equals(request.getPath())) {
+                        submitted.set(request.getBody().readUtf8());
+                        return new MockResponse().setBody("{\"session_id\":7}");
+                    }
                     return new MockResponse().setBody("{\"status\":\"reviewing\"}");
                 }
             });
             String address = server.url("/").toString().replaceAll("/+$", "");
-            LocalCaptureSession saved = LocalCaptureSession.create(new File(context.getFilesDir(), "local-scans"), address, "mixed");
+            LocalCaptureSession saved = LocalCaptureSession.create(new File(context.getFilesDir(), "local-scans"), address, "mixed", 90);
             saved.commit(new CaptureReviewStore.Pending(0, new byte[]{1, 2, 3}, "", 270, ""));
             for (int run = 0; run < 2; run++) {
                 Surface surface = new Surface(); surface.holdForPage = true;
@@ -1001,13 +1005,16 @@ public class LocalReviewTest {
                         (state, lines, diagnostic) -> {}, new ClientIdentity("test", "test", "test"));
                 try {
                     controller.configureForLocalStart(address, "", 270); barrier(controller);
-                    controller.resumeLocalSession(saved.id()); barrier(controller);
+                    if (run == 0) controller.resumeLocalSession(saved.id(), 70, accepted -> assertTrue(accepted));
+                    else controller.resumeLocalSession(saved.id());
+                    barrier(controller);
                     if (run == 0) {
                         controller.completeListening(); barrier(controller);
                         ((ExecutorService)get(controller, "localNetwork")).submit(() -> {}).get(5, TimeUnit.SECONDS);
                         barrier(controller);
                         LocalCaptureSession restored = LocalCaptureSession.load(new File(context.getFilesDir(), "local-scans"), saved.id());
                         assertTrue(restored.audioComplete());
+                        assertEquals(70, restored.targetScorePercent());
                         assertEquals(LocalCaptureSession.Phase.CAPTURE, restored.phase());
                         assertTrue(controller.isAutoCaptureEnabled());
                         assertFalse(requests.stream().anyMatch(path -> path.contains("finalize-reading") || path.contains("document-audio")));
@@ -1017,6 +1024,7 @@ public class LocalReviewTest {
                         barrier(controller);
                         assertEquals(1, java.util.Collections.frequency(requests, "/v1/exam-sessions/7/finalize-reading?solve=background"));
                         assertEquals(1, java.util.Collections.frequency(requests, "/v1/exam-sessions/7/document-audio"));
+                        assertEquals(70, new org.json.JSONObject(submitted.get()).getInt("target_score_percent"));
                     }
                 } finally { controller.close(); }
             }

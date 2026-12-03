@@ -19,6 +19,33 @@ import org.robolectric.annotation.Config;
 public class AnswerBundleTest {
     private final String digest = "a".repeat(64);
 
+    @Test public void practiceSummaryPreservesLegacyBundlesAndKeepsInvalidExamplesOutOfTheAnswers() throws Exception {
+        AnswerBundle ordinary = new AnswerBundle("7", digest, 1, List.of(AnswerItem.ready("g", "練習", "q", "問", "6")));
+        assertSame(ordinary, ordinary.forStudyTarget(100));
+        AnswerBundle missing = ordinary.forStudyTarget(90);
+        AnswerReader reader = new AnswerReader(missing, 80, 4, String::length, true);
+        assertTrue(reader.page().sourceText.contains("90%"));
+        assertTrue(reader.page().sourceText.contains("届いていません"));
+        JSONObject data = new JSONObject(ordinary.toJson()).put("study_review", new JSONObject()
+                .put("target_percent", 100).put("status", "ready").put("earned_points", 12)
+                .put("max_points", 12).put("result_percent", 100).put("estimated", false)
+                .put("examples", new JSONObject()));
+        AnswerBundle full = AnswerBundle.fromJson(data.toString());
+        reader = new AnswerReader(full, 80, 4, String::length, true);
+        assertEquals("目標得点率 100%\n結果 100%\n予想得点 12 / 12点", reader.page().sourceText);
+        reader.forward();
+        assertEquals("q", reader.positionQuestionId());
+        assertTrue(reader.indexLabel().startsWith("正答"));
+        reader.restore("q", 0);
+        assertEquals("a saved first answer differs from the initial score page", 2, reader.pageNumber());
+        data.getJSONObject("study_review").getJSONObject("examples").put("q", new JSONObject().put("answer", "8"));
+        AnswerBundle broken = AnswerBundle.fromJson(data.toString());
+        reader = new AnswerReader(broken, 80, 4, String::length, true);
+        assertTrue(reader.page().sourceText.contains("復習データを読み取れません"));
+        assertEquals("6", reader.current().answer);
+        assertEquals(2, reader.pageCount());
+    }
+
     @Test public void streamBoundsApplyBeforeAnOversizedTokenOrBodyIsAllocated() throws Exception {
         InputStream hugeString = new SequenceInputStream(new ByteArrayInputStream(
                 "{\"unknown\":\"".getBytes(StandardCharsets.UTF_8)),

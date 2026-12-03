@@ -25,7 +25,7 @@ def client(tmp_path, monkeypatch):
     return TestClient(main.app)
 
 
-def _session_with(client, pages, mode="study"):
+def _session_with(client, pages, mode="study", **settings):
     doc_id = client.post("/v1/documents", json={"title": "t"}).json()["document_id"]
     for index, text in enumerate(pages):
         client.post(
@@ -40,6 +40,7 @@ def _session_with(client, pages, mode="study"):
             "document_id": doc_id,
             "exam_type": "written",
             "answer_format": "mark",
+            **settings,
         },
     ).json()["session_id"]
     return doc_id, session_id
@@ -642,6 +643,81 @@ def _replies(*rows):
     return [({"group": group, "label": label, "pages": pages},
              SolveResult(answer=answer) if isinstance(answer, str) else answer)
             for group, label, pages, answer in rows]
+
+
+@pytest.mark.parametrize(("target", "awarded", "percent"), [(100, 3, 100), (90, 2, 90), (70, 0, 70)])
+def test_study_score_from_session_through_finalized_offline_bundle(client, monkeypatch, target, awarded, percent):
+    from app import main
+
+    _, sid = _session_with(client, ["問1 長方形の周長を求めよ。\n問2 面積を求めよ。"],
+                           mode="mock", target_score_percent=target)
+    url = f"/v1/exam-sessions/{sid}"
+    assert client.get(url).json()["target_score_percent"] == target
+    assert client.get(url + "/answer-bundle").status_code == 409
+    monkeypatch.setenv("ROKID_SOLVER", "test-provider")
+    calls = []
+    example = {"answer": "14 cm²", "cause": "周長の式を面積にも使った", "knowledge": "長方形の面積と周長",
+               "prevention": "求める量と単位を確かめ、縦と横を掛ける"}
+
+    def answer_all(question):
+        calls.append(question.target_score_percent)
+        replies = _replies(("第1問", "問1", [1], "14 cm"), ("第1問", "問2", [1], "12 cm²"))
+        for (_, result), possible, earned in zip(replies, [7, 3], [7, awarded]):
+            result.extras["study_score"] = {"max_points": possible, "earned_points": earned,
+                                            "estimated": target == 90,
+                                            **({"example": example} if earned < possible else {})}
+        return replies
+
+    monkeypatch.setattr(main, "_answer_all", answer_all)
+    bundle = _background_finalize_and_wait(client, sid, lambda items: all(i["status"] == "ready" for i in items))
+    first, second = bundle["items"]
+    assert [first["answer"], second["answer"]] == ["14 cm", "12 cm²"]
+    assert "example" not in second and "study_score" not in second
+    assert bundle["study_review"] == {"target_percent": target, "status": "ready", "result_percent": percent,
+                                      "earned_points": 7 + awarded, "max_points": 10, "estimated": target == 90,
+                                      "examples": {second["question_id"]: example} if target < 100 else {}}
+    # The durable latest solution and session settings survive a fresh API client and a repeated finalize.
+    reopened = TestClient(main.app)
+    assert reopened.post(url + "/finalize-reading?solve=background").status_code == 200
+    assert reopened.get(url + "/answer-bundle").json() == bundle
+    assert calls == [target]
+
+
+def test_study_setting_is_opt_in_and_scoped_to_permitted_sessions(client):
+    normal = client.post("/v1/exam-sessions", json={}).json()
+    assert "target_score_percent" not in normal
+    for value in [80, "90", True, 70.5]:
+        assert client.post("/v1/exam-sessions", json={"target_score_percent": value}).status_code in (400, 422)
+    assert client.post("/v1/exam-sessions", json={"mode": "real", "target_score_percent": 90}).status_code == 400
+
+
+def test_retake_keeps_target_and_cannot_mix_grades_from_two_readings(client, monkeypatch):
+    from app import main
+
+    doc, sid = _session_with(client, ["問1 長さ。\n問2 面積。"], target_score_percent=100)
+    url = f"/v1/exam-sessions/{sid}"
+    monkeypatch.setenv("ROKID_SOLVER", "test-provider")
+    targets = []
+
+    def answer(question):
+        targets.append(question.target_score_percent)
+        replies = _replies(("第1問", "問1", [1], "5 m"), ("第1問", "問2", [1], "6 m²"))
+        for _, result in replies:
+            result.extras["study_score"] = {"earned_points": 5, "max_points": 5, "estimated": False}
+        return replies[:1] if len(targets) == 2 else replies
+
+    monkeypatch.setattr(main, "_answer_all", answer)
+    ready = lambda items: items and all(item["status"] == "ready" for item in items)  # noqa: E731
+    first = _background_finalize_and_wait(client, sid, ready)
+    assert first["study_review"]["max_points"] == 10
+    assert client.post(url + "/retake").status_code == 200
+    assert client.get(url + "/answer-bundle").status_code == 409
+    assert client.post(f"/v1/documents/{doc}/finalize").status_code == 200
+    second = _background_finalize_and_wait(client, sid, ready)
+    assert targets == [100, 100]
+    assert second["study_review"]["status"] == "unavailable"
+    assert "earned_points" not in second["study_review"]
+    assert second["items"][1]["answer"] == first["items"][1]["answer"]
 
 
 def test_one_message_names_and_answers_the_whole_deck(client, monkeypatch):

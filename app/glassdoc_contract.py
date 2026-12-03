@@ -6,6 +6,7 @@ GLASSDOC_OPERATION_CONTRACT = {
     "startup": {
         "requires_selection": True,
         "modes": ["normal", "mixed", "listening"],
+        "study_target_percent": {"default": 100, "tap_cycle": [100, 90, 70], "persisted": True},
         "select": "swipe",
         "start": "single_tap",
         "resume": "explicit_selection",
@@ -55,6 +56,7 @@ GLASSDOC_OPERATION_CONTRACT = {
         "exit": "two_more_double_taps_within_3_seconds_while_waiting",
         "writing_done_counts_toward_exit": False,
         "offline_after_download": True,
+        "study_review": "target_and_weighted_score_then_correct_answers_and_labeled_mistake_examples",
     },
     "display_idle": {
         "seconds": 5,

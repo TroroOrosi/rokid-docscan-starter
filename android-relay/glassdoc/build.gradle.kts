@@ -86,8 +86,8 @@ android {
         // 97 adds two launch-only options for a worn pass (--ez watch_field, --ez watch_record); a use is unchanged.
         // 98 takes the gyroscope's zero offset out of the stillness of a frame, waits for a camera the system
         // refuses while the glasses sleep, and changes the answers' order and the double tap (Glasses View 1.54.0).
-        versionCode = 98
-        versionName = "0.44.22"
+        versionCode = 99
+        versionName = "0.45.0"
     }
 
     // Same reasoning as `:glassapp`: a vendor installer that reads JAR
